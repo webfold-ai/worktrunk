@@ -2,6 +2,8 @@
 
 <h1><img src="docs/public/logo.png" alt="Worktrunk logo" width="50" align="absmiddle">&nbsp;&nbsp;Worktrunk</h1>
 
+> **FORK-NOTICE.** This repository is a fork of [max-sixty/worktrunk](https://github.com/max-sixty/worktrunk), the work of its authors. The README below is upstream's and is left as it is. Licence: MIT OR Apache-2.0, the same as upstream (see `LICENSE-MIT` and `LICENSE-APACHE`). What differs: nothing. When this notice was added, the fork's `main` was identical to upstream `main`. For documentation, releases and bug reports, use upstream: <https://worktrunk.dev>.
+
 <!-- Crates.io badge below disabled while shields.io is rate-limited by crates.io
      (renders "CRATES.IO: INVALID"). Tracking: badges/shields#11879. Restore once fixed.
      [![Crates.io](https://img.shields.io/crates/v/worktrunk?style=for-the-badge&logo=rust)](https://crates.io/crates/worktrunk)

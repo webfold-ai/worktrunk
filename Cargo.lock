@@ -4715,7 +4715,7 @@ dependencies = [
 
 [[package]]
 name = "worktrunk"
-version = "0.83.0"
+version = "1.0.0"
 dependencies = [
  "ansi-str",
  "ansi-to-tui",

@@ -289,7 +289,7 @@ fn test_relocate_dirty_without_commit(repo: TestRepo) {
 }
 
 /// Test that a dirty main worktree is still skipped — its relocation runs
-/// `git checkout <default-branch>` which refuses to switch over uncommitted
+/// `git switch <default-branch>` which refuses to switch over uncommitted
 /// changes.
 #[rstest]
 fn test_relocate_dirty_main_worktree_skipped(repo: TestRepo) {
@@ -874,6 +874,28 @@ fn test_relocate_main_worktree(repo: TestRepo) {
     );
 }
 
+/// The template maps branch `repo` to the main worktree's directory, which
+/// stays put when main relocates, while main's branch `feat` targets the
+/// directory `repo` stands in. Neither can move: `repo` isn't parked in staging
+/// and then moved inside the main worktree.
+#[rstest]
+fn test_relocate_target_is_main_worktree(mut repo: TestRepo) {
+    let parent = worktree_parent(&repo);
+    repo.run_git(&["checkout", "-b", "feat"]);
+    let linked = repo.add_worktree_at_path("repo", &parent.join("feat"));
+    repo.write_test_config("worktree-path = \"{{ repo_path }}/../{{ branch }}\"\n");
+
+    assert_cmd_snapshot!(make_snapshot_cmd(
+        &repo,
+        "step",
+        &["relocate", "feat", "repo"],
+        None
+    ));
+
+    assert_branch_at(&repo, repo.root_path(), "feat");
+    assert_branch_at(&repo, &linked, "repo");
+}
+
 /// Regression: a branch literally named `-foo` (creatable via `git
 /// update-ref refs/heads/-foo HEAD`) must round-trip through main worktree
 /// relocation without `git worktree add` parsing the ref as a flag.
@@ -947,159 +969,79 @@ fn test_relocate_swap(repo: TestRepo) {
     assert_staging_empty(&repo);
 }
 
-/// Two independent relocation cycles must not share a temporary worktree path.
+/// Every move, the temporary one of a swap included, is followed by a stop of
+/// the moved worktree's fsmonitor daemon at its new path. On Linux a daemon left
+/// running keeps watching the old path, so `git status` misses later edits and
+/// `wt remove` deletes them as clean. A stop before the move would leave time for
+/// another `git status` to start a daemon at the old path.
 ///
-/// These branch names produce the same filename under the current 3-character
-/// hash. The first cycle keeps its worktree in staging until all cycles have
-/// been broken, so the second cycle used to fail when it tried to reuse that
-/// live path.
+/// A `git` shim on `PATH` logs each move's destination and each stop's worktree,
+/// so the test doesn't need a Git with an fsmonitor daemon for this platform.
 #[rstest]
-fn test_relocate_disjoint_swaps_with_colliding_temp_names(repo: TestRepo) {
-    const FIRST: &str = "a/a-a-a/a-a/a/a-a/a";
-    const SECOND: &str = "a-a-a-a/a/a-a/a/a-a";
-    assert_eq!(
-        worktrunk::path::sanitize_for_filename(FIRST),
-        worktrunk::path::sanitize_for_filename(SECOND),
-        "test premise: both branches must sanitize to the same filename"
-    );
+#[cfg(unix)]
+fn test_relocate_stops_fsmonitor_after_each_move(repo: TestRepo) {
+    use std::os::unix::fs::PermissionsExt;
 
     let parent = worktree_parent(&repo);
-    let first_source = parent.join("aaa-first");
-    let first_target = parent.join("bbb-first-partner");
-    let second_source = parent.join("ccc-second");
-    let second_target = parent.join("ddd-second-partner");
-
-    for (branch, path) in [
-        (FIRST, &first_source),
-        ("first-partner", &first_target),
-        (SECOND, &second_source),
-        ("second-partner", &second_target),
-    ] {
+    for (branch, at) in [("alpha", "repo.beta"), ("beta", "repo.alpha")] {
+        let path = parent.join(at);
         repo.run_git(&["worktree", "add", "-b", branch, path.to_str().unwrap()]);
     }
 
-    let worktrunk_config = format!(
-        r#"
-worktree-path = "{{% if branch == '{FIRST}' %}}{}{{% elif branch == 'first-partner' %}}{}{{% elif branch == '{SECOND}' %}}{}{{% elif branch == 'second-partner' %}}{}{{% else %}}../{{{{ repo }}}}.{{{{ branch | sanitize }}}}{{% endif %}}"
+    let scratch = crate::common::test_tempdir();
+    let log = scratch.path().join("log");
+    let bin_dir = scratch.path().join("bin");
+    fs::create_dir(&bin_dir).unwrap();
+    let shim = bin_dir.join("git");
+    fs::write(
+        &shim,
+        format!(
+            r#"#!/bin/sh
+case "$1 $2" in
+  'fsmonitor--daemon stop')
+    echo "stop $(basename "$(pwd)")" >> {log}
+    exit 0 ;;
+  'worktree move')
+    echo "move $(basename "$4")" >> {log} ;;
+esac
+exec {real_git} "$@"
 "#,
-        first_target.to_slash_lossy(),
-        first_source.to_slash_lossy(),
-        second_target.to_slash_lossy(),
-        second_source.to_slash_lossy(),
-    );
-    fs::write(repo.test_config_path(), worktrunk_config).unwrap();
+            log = shell_escape::unix::escape(log.to_string_lossy()),
+            real_git = shell_escape::unix::escape(which::which("git").unwrap().to_string_lossy()),
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
 
-    let output = repo
-        .wt_command()
-        .args([
-            "step",
-            "relocate",
-            FIRST,
-            "first-partner",
-            SECOND,
-            "second-partner",
-        ])
-        .output()
-        .unwrap();
+    let mut cmd = repo.wt_command();
+    crate::common::prepend_path(&mut cmd, &bin_dir);
+    let output = cmd.args(["step", "relocate"]).output().unwrap();
     assert!(
         output.status.success(),
-        "both swaps should relocate; stderr:\n{}",
+        "wt step relocate failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
 
-    for (path, branch) in [
-        (&first_target, FIRST),
-        (&first_source, "first-partner"),
-        (&second_target, SECOND),
-        (&second_source, "second-partner"),
-    ] {
-        assert_branch_at(&repo, path, branch);
-    }
+    insta::assert_snapshot!(fs::read_to_string(&log).unwrap(), @"
+    move 0-beta
+    stop 0-beta
+    move repo.alpha
+    stop repo.alpha
+    move repo.beta
+    stop repo.beta
+    ");
 }
 
-/// A worktree whose target is occupied by a *blocked* worktree must itself be
-/// skipped, not temp-moved.
-///
-/// Regression: `beta` sits at `alpha`'s target, so `alpha` depends on `beta`
-/// vacating — but `beta`'s own target is a plain non-worktree file with no
-/// `--clobber`, so `beta` is blocked and never moves. Previously the no-progress
-/// branch treated `alpha` as a cycle, temp-moved it into the staging dir, and
-/// `finalize` then failed moving it into the still-occupied target — erroring
-/// out and stranding `alpha` in `.git/wt/staging/relocate/`.
-#[rstest]
-fn test_relocate_blocked_occupant_skips_dependent(repo: TestRepo) {
-    let parent = worktree_parent(&repo);
-
-    // beta occupies alpha's expected path (repo.alpha).
-    let path_alpha = parent.join("repo.alpha");
-    repo.run_git(&[
-        "worktree",
-        "add",
-        "-b",
-        "beta",
-        path_alpha.to_str().unwrap(),
-    ]);
-
-    // alpha lives at a non-standard location and wants repo.alpha.
-    let wrong_alpha = parent.join("wrong-alpha");
-    repo.run_git(&[
-        "worktree",
-        "add",
-        "-b",
-        "alpha",
-        wrong_alpha.to_str().unwrap(),
-    ]);
-
-    // Block beta's target (repo.beta) with a plain, non-worktree directory.
-    let path_beta = parent.join("repo.beta");
-    fs::create_dir_all(&path_beta).unwrap();
-    fs::write(path_beta.join("blocker.txt"), "blocker").unwrap();
-
-    // Both are skipped; the command must succeed and strand nothing.
-    assert_cmd_snapshot!(make_snapshot_cmd(
-        &repo,
-        "step",
-        &["relocate", "alpha", "beta"],
-        None
-    ));
-
-    // alpha stays at its original location (not stranded in staging).
-    assert_branch_at(&repo, &wrong_alpha, "alpha");
-    // beta stays where it was (still occupying repo.alpha).
-    assert_branch_at(&repo, &path_alpha, "beta");
-    assert_staging_empty(&repo);
-}
-
-/// A blocked occupant must propagate transitively down a chain of dependents,
-/// across multiple resolution passes.
-///
-/// Extends `test_relocate_blocked_occupant_skips_dependent` to a 3-level chain
-/// (`alpha → beta → gamma-blocked`) that specifically exercises the loop's
-/// `made_progress` re-drive. `gamma`'s target is a plain non-worktree directory
-/// (no `--clobber`), so `gamma` is blocked at construction; `beta` occupies
-/// `gamma`'s dependency (sits at repo.beta) and `alpha` occupies `beta`'s (sits
-/// at repo.alpha), so the block can only reach `alpha` one pass after it reaches
-/// `beta`.
-///
-/// The re-drive is only load-bearing when a dependent is *iterated before* its
-/// occupant within a pass. Worktrees are processed in `git worktree list` order
-/// (git sorts linked worktrees by registration id ≈ path basename), independent
-/// of the argument order — so `alpha` is parked at `aaa-alpha`, whose basename
-/// sorts before `beta`'s `repo.alpha`. That makes pass 1 visit `alpha` while
-/// `beta` is still pending (no block yet → `alpha` stays pending), then block
-/// `beta` (occupant `gamma` already blocked). Only the `made_progress` re-drive
-/// runs a pass 2 that sees `beta` blocked and blocks `alpha` in turn. Drop the
-/// re-drive and pass 1 falls straight into `break_cycle`, which temp-moves the
-/// still-pending `alpha` and `finalize` then misplaces it into the occupied
-/// `repo.alpha` — the exact bug this guards. (Parking `alpha` at a path that
-/// sorts *after* `repo.alpha` collapses the chain into a single pass and no
-/// longer tests the re-drive; see the 2-level test.)
+/// A skipped worktree keeps its directory, so one whose target that
+/// directory is gets skipped too, down a chain: `gamma`'s target is a plain
+/// directory (no `--clobber`), `gamma` sits at `beta`'s target, and `beta` at
+/// `alpha`'s. Named in this order, `alpha` and `beta` are judged before the
+/// skips that block them, so planning repeats until a pass skips nothing.
 #[rstest]
 fn test_relocate_blocked_occupant_skips_chain(repo: TestRepo) {
     let parent = worktree_parent(&repo);
 
-    // alpha lives at aaa-alpha (basename sorts before repo.alpha, so alpha is
-    // iterated before its occupant beta) and wants repo.alpha.
+    // alpha lives at a non-standard location and wants repo.alpha.
     let wrong_alpha = parent.join("aaa-alpha");
     repo.run_git(&[
         "worktree",
@@ -1181,64 +1123,33 @@ fn test_relocate_multiple(repo: TestRepo) {
     }
 }
 
-/// Test that two worktrees targeting the same path doesn't panic
-///
-/// Before the fix, this would panic with "existing target must be a tracked worktree"
-/// because after the first worktree moved, the second would find an occupied target
-/// that wasn't in the tracking map.
+/// The default template maps `fix/ui` and `fix-ui` to one path. The first
+/// branch named keeps it, even after `old` vacates it, and the other is
+/// skipped rather than moved inside the first's directory.
 #[rstest]
-fn test_relocate_same_target_no_panic(repo: TestRepo) {
+fn test_relocate_same_target_skips_later_branch(repo: TestRepo) {
     let parent = worktree_parent(&repo);
+    let target = parent.join("repo.fix-ui");
+    let elsewhere_1 = parent.join("elsewhere-1");
+    let elsewhere_2 = parent.join("elsewhere-2");
+    for (branch, path) in [
+        ("old", &target),
+        ("fix/ui", &elsewhere_1),
+        ("fix-ui", &elsewhere_2),
+    ] {
+        repo.run_git(&["worktree", "add", "-b", branch, path.to_str().unwrap()]);
+    }
 
-    // Create two worktrees at non-standard locations
-    let wrong_path1 = parent.join("wrong-location-1");
-    let wrong_path2 = parent.join("wrong-location-2");
-    repo.run_git(&[
-        "worktree",
-        "add",
-        "-b",
-        "alpha",
-        wrong_path1.to_str().unwrap(),
-    ]);
-    repo.run_git(&[
-        "worktree",
-        "add",
-        "-b",
-        "beta",
-        wrong_path2.to_str().unwrap(),
-    ]);
-
-    // Configure a template that maps BOTH branches to the same path
-    // This creates the "same target" scenario
-    let worktrunk_config = r#"
-worktree-path = "{{ repo }}.shared"
-"#;
-    fs::write(repo.test_config_path(), worktrunk_config).unwrap();
-
-    // Relocate only alpha and beta (exclude any other branches from prior tests)
-    // Previously this would panic
     assert_cmd_snapshot!(make_snapshot_cmd(
         &repo,
         "step",
-        &["relocate", "alpha", "beta"],
+        &["relocate", "old", "fix/ui", "fix-ui"],
         None
     ));
 
-    // Verify first worktree moved to shared location
-    // Note: {{ repo }} in template uses repo NAME, so path is inside repo root
-    let shared_path = repo.root_path().join("repo.shared");
-    assert!(
-        shared_path.exists(),
-        "First worktree should be at shared path: {}",
-        shared_path.display()
-    );
-
-    // Second worktree should still be at its original location (skipped)
-    // It was skipped because the target was occupied after first moved there
-    assert!(
-        wrong_path1.exists() || wrong_path2.exists(),
-        "One worktree should remain at original location (skipped)"
-    );
+    assert_branch_at(&repo, &parent.join("repo.old"), "old");
+    assert_branch_at(&repo, &target, "fix/ui");
+    assert_branch_at(&repo, &elsewhere_2, "fix-ui");
 }
 
 /// Test that template expansion errors are reported gracefully
@@ -1333,7 +1244,7 @@ fn test_relocate_template_error_counted_in_summary(repo: TestRepo) {
 }
 
 /// Regression test: main worktree relocation must surface a failed
-/// `git checkout <default_branch>` rather than silently claiming success.
+/// `git switch <default_branch>` rather than silently claiming success.
 ///
 /// Setup engineers a state where `worktrunk.default-branch` is set to a
 /// branch that does not exist locally. `Repository::default_branch()`
@@ -1358,7 +1269,7 @@ fn test_relocate_main_worktree_checkout_failure_surfaces(repo: TestRepo) {
     // Point worktrunk's default-branch cache at a branch that doesn't
     // resolve locally. `default_branch()` now returns this value without
     // validating it, so relocate's preflight does NOT bail and the main
-    // worktree code path runs `git checkout nonexistent-branch-xyz`.
+    // worktree code path runs `git switch nonexistent-branch-xyz`.
     repo.run_git(&[
         "config",
         "worktrunk.default-branch",
@@ -1491,7 +1402,7 @@ fn test_relocate_json_with_skip(repo: TestRepo) {
     let repo_path = repo.root_path().to_path_buf();
     // Switch the main worktree to a feature branch so it becomes a relocation
     // candidate, then dirty it. A dirty main worktree is skipped because its
-    // relocation runs `git checkout`, which won't switch over dirty state.
+    // relocation runs `git switch`, which won't switch over dirty state.
     repo.run_git(&["checkout", "-b", "feature"]);
     fs::write(repo_path.join("dirty.txt"), "uncommitted").unwrap();
 
@@ -1888,4 +1799,259 @@ fn test_relocate_main_leaves_shell_in_nested_worktree(repo: TestRepo) {
         "",
         "the shell in `other` should stay put, not follow `feature`"
     );
+}
+
+/// A worktree whose target lies inside another pending worktree waits for
+/// that one to leave. `b` sits at `wt/a`, a path its branch doesn't name, and
+/// `a/y`, though named first, waits until `b` has moved on to `wt/b` before
+/// moving to `wt/a/y`. Moving `a/y` first would put it inside `b`.
+#[rstest]
+fn test_relocate_waits_for_worktree_holding_target(mut repo: TestRepo) {
+    let parent = worktree_parent(&repo);
+    repo.add_worktree_at_path("b", &parent.join("wt/a"));
+    let elsewhere = repo.add_worktree_at_path("a/y", &parent.join("elsewhere"));
+    fs::write(elsewhere.join("untracked.txt"), "untracked").unwrap();
+    repo.write_test_config("worktree-path = \"../wt/{{ branch }}\"\n");
+
+    assert_cmd_snapshot!(make_snapshot_cmd(
+        &repo,
+        "step",
+        &["relocate", "a/y", "b"],
+        None
+    ));
+
+    let nested = parent.join("wt/a/y");
+    assert_branch_at(&repo, &nested, "a/y");
+    assert!(nested.join("untracked.txt").exists());
+    assert_branch_at(&repo, &parent.join("wt/b"), "b");
+    let list = repo.git_output(&["worktree", "list", "--porcelain"]);
+    assert!(!list.contains("prunable"), "{list}");
+}
+
+/// A target inside another candidate's target waits for that one to arrive.
+/// The template strips `feature/`, so `foo/bar` targets `wt/foo/bar`, inside
+/// `feature/foo`'s `wt/foo`. Named first, `foo/bar` still moves last: moving it
+/// first would create `wt/foo` and leave `feature/foo` no way in. And
+/// `feature/foo` sits inside `outer`, which waits for it to move out.
+#[rstest]
+fn test_relocate_places_enclosing_target_first(mut repo: TestRepo) {
+    let parent = worktree_parent(&repo);
+    repo.add_worktree_at_path("outer", &parent.join("wt/outer-old"));
+    repo.add_worktree_at_path("feature/foo", &parent.join("wt/outer-old/ff"));
+    repo.add_worktree_at_path("foo/bar", &parent.join("elsewhere"));
+    repo.write_test_config("worktree-path = \"../wt/{{ branch | replace('feature/', '') }}\"\n");
+
+    let output = make_snapshot_cmd(
+        &repo,
+        "step",
+        &["relocate", "foo/bar", "feature/foo", "outer"],
+        None,
+    )
+    .output()
+    .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    assert_branch_at(&repo, &parent.join("wt/foo"), "feature/foo");
+    assert_branch_at(&repo, &parent.join("wt/foo/bar"), "foo/bar");
+    assert_branch_at(&repo, &parent.join("wt/outer"), "outer");
+    let list = repo.git_output(&["worktree", "list", "--porcelain"]);
+    assert!(!list.contains("prunable"), "{list}");
+}
+
+/// A target that exists only once an earlier move has landed is skipped, not
+/// moved into: `feature/foo`'s checkout brings a tracked `bar` directory to
+/// `wt/foo`, where the template puts `foo/bar`.
+#[rstest]
+fn test_relocate_skips_target_an_earlier_move_filled(mut repo: TestRepo) {
+    let parent = worktree_parent(&repo);
+    let foo = repo.add_worktree_at_path("feature/foo", &parent.join("ff"));
+    fs::create_dir(foo.join("bar")).unwrap();
+    fs::write(foo.join("bar/file.txt"), "tracked").unwrap();
+    repo.run_git_in(&foo, &["add", "bar"]);
+    repo.run_git_in(&foo, &["commit", "-m", "add bar"]);
+    let bar = repo.add_worktree_at_path("foo/bar", &parent.join("fb"));
+    repo.write_test_config("worktree-path = \"../wt/{{ branch | replace('feature/', '') }}\"\n");
+
+    assert_cmd_snapshot!(make_snapshot_cmd(
+        &repo,
+        "step",
+        &["relocate", "foo/bar", "feature/foo"],
+        None
+    ));
+
+    assert_branch_at(&repo, &parent.join("wt/foo"), "feature/foo");
+    assert_branch_at(&repo, &bar, "foo/bar");
+}
+
+/// Relocate never moves a worktree into a directory that is already there:
+/// with `a` and `b` at each other's targets, a leftover directory at `a`'s
+/// staging slot fails the run before anything moves.
+#[rstest]
+fn test_relocate_refuses_occupied_staging_slot(mut repo: TestRepo) {
+    let parent = worktree_parent(&repo);
+    let at_b = repo.add_worktree_at_path("a", &parent.join("wt/b"));
+    let at_a = repo.add_worktree_at_path("b", &parent.join("wt/a"));
+    fs::create_dir_all(repo.root_path().join(".git/wt/staging/relocate/0-a")).unwrap();
+    repo.write_test_config("worktree-path = \"../wt/{{ branch }}\"\n");
+
+    assert_cmd_snapshot!(make_snapshot_cmd(
+        &repo,
+        "step",
+        &["relocate", "a", "b"],
+        None
+    ));
+
+    assert_branch_at(&repo, &at_b, "a");
+    assert_branch_at(&repo, &at_a, "b");
+}
+
+/// A worktree holding another waits for the inner one to move out, then
+/// moves: `d` moves from inside `b` to `wt/d`, then `b` moves to `wt/b`.
+#[rstest]
+fn test_relocate_moves_worktree_once_inner_moves_out(mut repo: TestRepo) {
+    let parent = worktree_parent(&repo);
+    repo.add_worktree_at_path("b", &parent.join("wt/x"));
+    repo.add_worktree_at_path("d", &parent.join("wt/x/d-old"));
+    repo.write_test_config("worktree-path = \"../wt/{{ branch }}\"\n");
+
+    let output = make_snapshot_cmd(&repo, "step", &["relocate", "b", "d"], None)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    assert_branch_at(&repo, &parent.join("wt/b"), "b");
+    assert_branch_at(&repo, &parent.join("wt/d"), "d");
+    let list = repo.git_output(&["worktree", "list", "--porcelain"]);
+    assert!(!list.contains("prunable"), "{list}");
+}
+
+/// A worktree holding another is skipped before relocate breaks a cycle.
+///
+/// `b` and `c` sit at each other's targets, and a detached worktree sits
+/// inside `b`. `c` is named first, so parking it in staging before finding
+/// that `b` can't move would leave `c`'s target occupied; `b` is skipped
+/// first, and `c` with it.
+#[rstest]
+fn test_relocate_skips_worktree_holding_another_in_cycle(mut repo: TestRepo) {
+    let parent = worktree_parent(&repo);
+    let c_path = repo.add_worktree_at_path("c", &parent.join("wt/b"));
+    let b_path = repo.add_worktree_at_path("b", &parent.join("wt/c"));
+    repo.run_git(&[
+        "worktree",
+        "add",
+        "--detach",
+        b_path.join("inner").to_str().unwrap(),
+    ]);
+    repo.write_test_config("worktree-path = \"../wt/{{ branch }}\"\n");
+
+    assert_cmd_snapshot!(make_snapshot_cmd(
+        &repo,
+        "step",
+        &["relocate", "c", "b"],
+        None
+    ));
+
+    assert_branch_at(&repo, &b_path, "b");
+    assert_branch_at(&repo, &c_path, "c");
+    let list = repo.git_output(&["worktree", "list", "--porcelain"]);
+    assert!(!list.contains("prunable"), "{list}");
+    assert_staging_empty(&repo);
+}
+
+/// A target directory that contains a worktree is skipped, even with
+/// `--clobber`: backing it up would carry that worktree along. Here the
+/// worktree inside is the one being relocated, `feat` at `wt/feat/repo`.
+#[rstest]
+fn test_relocate_skips_target_containing_worktree(mut repo: TestRepo) {
+    let parent = worktree_parent(&repo);
+    let feat_path = repo.add_worktree_at_path("feat", &parent.join("wt/feat/repo"));
+    repo.write_test_config("worktree-path = \"../wt/{{ branch }}\"\n");
+
+    assert_cmd_snapshot!(make_snapshot_cmd(
+        &repo,
+        "step",
+        &["relocate", "--clobber", "feat"],
+        None
+    ));
+
+    assert_branch_at(&repo, &feat_path, "feat");
+    let list = repo.git_output(&["worktree", "list", "--porcelain"]);
+    assert!(!list.contains("prunable"), "{list}");
+}
+
+/// A template that nests worktrees under directories nothing has created yet
+/// still relocates: `git worktree move` doesn't create leading directories, so
+/// relocate creates the destination's parent first, as `wt switch --create`
+/// (via `git worktree add`) does for the same template.
+#[rstest]
+fn test_relocate_creates_missing_parent_dirs(repo: TestRepo) {
+    let parent = worktree_parent(&repo);
+
+    let wrong_path = parent.join("wrong-location");
+    repo.run_git(&[
+        "worktree",
+        "add",
+        "-b",
+        "feature",
+        wrong_path.to_str().unwrap(),
+    ]);
+
+    let worktrunk_config = r#"
+worktree-path = "../nested/deeper/{{ branch | sanitize }}"
+"#;
+    fs::write(repo.test_config_path(), worktrunk_config).unwrap();
+
+    let expected_path = parent.join("nested/deeper/feature");
+    assert!(!expected_path.parent().unwrap().exists());
+
+    let output = make_snapshot_cmd(&repo, "step", &["relocate", "feature"], None)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "relocate should succeed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    assert!(!wrong_path.exists(), "old path should be gone");
+    assert_branch_at(&repo, &expected_path, "feature");
+}
+
+/// When the destination's parent can't be created (a file sits where a
+/// directory is needed), relocate fails clearly and leaves the worktree put.
+#[rstest]
+fn test_relocate_parent_dir_blocked_by_file(repo: TestRepo) {
+    let parent = worktree_parent(&repo);
+
+    let wrong_path = parent.join("wrong-location");
+    repo.run_git(&[
+        "worktree",
+        "add",
+        "-b",
+        "feature",
+        wrong_path.to_str().unwrap(),
+    ]);
+
+    let worktrunk_config = r#"
+worktree-path = "../blocker/{{ branch | sanitize }}"
+"#;
+    fs::write(repo.test_config_path(), worktrunk_config).unwrap();
+    fs::write(parent.join("blocker"), "not a directory").unwrap();
+
+    let output = make_snapshot_cmd(&repo, "step", &["relocate", "feature"], None)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "relocate should fail: {stderr}");
+    assert!(stderr.contains("Failed to create"), "{stderr}");
+
+    assert_branch_at(&repo, &wrong_path, "feature");
 }

@@ -195,7 +195,7 @@ pub struct JsonMain {
     /// Commits behind default branch
     pub behind: usize,
 
-    /// Lines added/deleted vs default branch
+    /// Lines merging into the default branch would add/delete
     #[serde(skip_serializing_if = "Option::is_none")]
     pub diff: Option<JsonDiff>,
 }
@@ -302,7 +302,7 @@ impl JsonItem {
         // `core.abbrev` and disambiguates without an extra subprocess. Lives on
         // `ListItem` directly so prunable worktrees still carry it even though
         // their `commit` (timestamp + message) is intentionally left empty.
-        let sha = if item.head() == worktrunk::git::NULL_OID {
+        let sha = if worktrunk::git::is_null_oid(item.head()) {
             String::new()
         } else {
             item.head().to_string()
@@ -614,7 +614,6 @@ mod tests {
                 url: "https://github.com/org/repo".to_string(),
                 provider: GitRepoProvider::GitHub,
                 host: "github.com".to_string(),
-                api_host: None,
                 owner: "org".to_string(),
                 name: "repo".to_string(),
                 project: None,
@@ -1001,7 +1000,6 @@ mod tests {
             url: "https://github.com/owner/repo".to_string(),
             provider: GitRepoProvider::GitHub,
             host: "github.com".to_string(),
-            api_host: None,
             owner: "owner".to_string(),
             name: "repo".to_string(),
             project: None,
@@ -1050,7 +1048,6 @@ mod tests {
                 url: "https://github.com/org/repo".to_string(),
                 provider: GitRepoProvider::GitHub,
                 host: "github.com".to_string(),
-                api_host: None,
                 owner: "org".to_string(),
                 name: "repo".to_string(),
                 project: None,

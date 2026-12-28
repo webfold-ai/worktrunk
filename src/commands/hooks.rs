@@ -10,7 +10,9 @@
 //! That holds regardless of which worktree the hook is *about*: `post-merge`
 //! runs in the merge target and `post-start` in the newly created worktree,
 //! but both select their commands from the invoking worktree's config — the
-//! same file `wt config show` reads.
+//! same file `wt config show` reads. When the file the user-config
+//! `project-config` template names exists, it replaces every worktree's
+//! `.config/wt.toml`, so all of them select from that one file.
 //!
 //! Two execution models split on whether a state mutation separates the
 //! approval gate from execution.
@@ -76,7 +78,7 @@ use anyhow::Context;
 use color_print::cformat;
 use worktrunk::HookType;
 use worktrunk::config::{CommandConfig, format_hook_variables};
-use worktrunk::git::{Repository, add_hook_skip_hint};
+use worktrunk::git::{ErrorExt, Repository, WorktrunkError, add_hook_skip_hint};
 use worktrunk::path::format_path_for_display;
 use worktrunk::styling::{
     eprintln, format_with_gutter, hint_message, info_message, progress_message, verbosity,
@@ -84,50 +86,16 @@ use worktrunk::styling::{
 };
 
 use super::command_executor::{
-    CommandContext, FailureStrategy, ForegroundStep, PipelineKind, alias_error_wrapper,
-    execute_pipeline_foreground, hook_error_wrapper, prepare_steps,
+    CommandContext, ForegroundStep, PipelineKind, alias_error_wrapper, execute_pipeline_foreground,
+    hook_error_wrapper, prepare_steps,
 };
 use super::hook_announcement::{SourcedStep, format_pipeline_summary};
-use crate::commands::process::{HookLog, spawn_detached_exec};
+use crate::commands::process::{HookLog, LogTarget, spawn_detached_exec};
 use crate::output::DirectivePassthrough;
+use crate::output::concurrent::render_prefixes;
 
-use super::hook_filter::{ParsedFilter, selected_hook_configs};
+use super::hook_filter::selected_hook_configs;
 use worktrunk::config::HookSource;
-
-/// Prepare hook steps from both user and project configs, preserving pipeline
-/// structure, and verify any name filter matched at least one command.
-/// Returns the steps (possibly empty if no hooks are configured).
-///
-/// Collects steps from user config first, then project config, applying the
-/// name filter to individual commands within each step. The filter supports
-/// source prefixes: `user:foo` or `project:foo` to run only from one source.
-///
-/// Shared by foreground, background registration, and dry-run so each path
-/// produces the same "no commands matched" error when a filter mismatches.
-pub(crate) fn prepare_and_check(
-    ctx: &CommandContext,
-    user_config: Option<&CommandConfig>,
-    project_config: Option<&CommandConfig>,
-    hook_type: HookType,
-    extra_vars: &[(&str, &str)],
-    name_filters: &[String],
-) -> anyhow::Result<Vec<SourcedStep>> {
-    let selected = selected_hook_configs(user_config, project_config, name_filters);
-    let result = prepare_selected(&selected, ctx, extra_vars, hook_type)?;
-
-    // Every surviving step keeps at least one command, so an empty result
-    // under a non-empty filter means nothing matched.
-    if !name_filters.is_empty() && result.is_empty() {
-        return Err(no_matching_commands_error(
-            hook_type,
-            name_filters,
-            user_config,
-            project_config,
-        ));
-    }
-
-    Ok(result)
-}
 
 /// Prepare frozen source/config selections without reading configuration.
 pub(crate) fn prepare_selected(
@@ -146,89 +114,6 @@ pub(crate) fn prepare_selected(
         }));
     }
     Ok(out)
-}
-
-/// Build the error for a filter that matched no commands.
-///
-/// A bare source filter (`user:` / `project:`) asks for every hook from one
-/// source rather than naming a command, so a miss means that source
-/// configures no hooks of this type — there is no name to have misspelled.
-/// That gets [`worktrunk::git::GitError::HookSourceNotConfigured`], pointing
-/// at the other source; a filter that did name a command gets
-/// [`worktrunk::git::GitError::HookCommandNotFound`], listing the available
-/// names across the filters' source scopes.
-fn no_matching_commands_error(
-    hook_type: HookType,
-    name_filters: &[String],
-    user_config: Option<&CommandConfig>,
-    project_config: Option<&CommandConfig>,
-) -> anyhow::Error {
-    // Show the combined filter string in the error
-    let filter_display = name_filters.join(", ");
-
-    let parsed_filters: Vec<ParsedFilter<'_>> = name_filters
-        .iter()
-        .map(|f| ParsedFilter::parse(f))
-        .collect();
-
-    let configured = |source: HookSource| {
-        let config = match source {
-            HookSource::User => user_config,
-            HookSource::Project => project_config,
-        };
-        config.is_some_and(|c| c.commands().next().is_some())
-    };
-    // Only when every filter is a bare source. A list that also names a
-    // command asked about that name, and answering about a source instead
-    // would leave the name unmentioned and offer an invocation nobody typed —
-    // so a mixed list falls through to `HookCommandNotFound`, which lists what
-    // is available across the scopes the filters named.
-    let all_bare = parsed_filters.iter().all(|f| f.name.is_empty());
-    if let Some(source) = all_bare
-        .then(|| {
-            parsed_filters
-                .iter()
-                .filter_map(|f| f.source)
-                .find(|source| !configured(*source))
-        })
-        .flatten()
-    {
-        let other = match source {
-            HookSource::User => HookSource::Project,
-            HookSource::Project => HookSource::User,
-        };
-        return worktrunk::git::GitError::HookSourceNotConfigured {
-            source: source.to_string(),
-            hook_type,
-            other_source: configured(other).then(|| other.to_string()),
-        }
-        .into();
-    }
-
-    let mut available = Vec::new();
-
-    let sources = [
-        (HookSource::User, user_config),
-        (HookSource::Project, project_config),
-    ];
-    for (source, config) in sources {
-        let Some(config) = config else { continue };
-        // Include this source if any filter matches it
-        if !parsed_filters.iter().any(|f| f.matches_source(source)) {
-            continue;
-        }
-        available.extend(config.commands().filter_map(|c| {
-            c.name
-                .as_deref()
-                .map(|name| source.command_label(Some(name)))
-        }));
-    }
-
-    worktrunk::git::GitError::HookCommandNotFound {
-        name: filter_display,
-        available,
-    }
-    .into()
 }
 
 /// Coordinates background hook announcements within a single `wt` command.
@@ -314,14 +199,12 @@ impl<'a> HookAnnouncer<'a> {
     ) -> anyhow::Result<()> {
         let project_config = ctx.repo.load_project_config()?;
         let user_hooks = ctx.config.hooks(ctx.project_id().as_ref());
-        let flat = prepare_and_check(
-            ctx,
+        let selected = selected_hook_configs(
             user_hooks.get(hook_type),
             project_config.as_ref().and_then(|c| c.hooks.get(hook_type)),
-            hook_type,
-            extra_vars,
             &[],
-        )?;
+        );
+        let flat = prepare_selected(&selected, ctx, extra_vars, hook_type)?;
         self.add_steps(ctx, hook_type, display_path, flat);
         Ok(())
     }
@@ -526,9 +409,9 @@ fn report_dropped_pipelines(dropped: &[PendingPipeline]) {
 
 /// Group sourced steps into one Vec per source, preserving insertion order.
 ///
-/// Background sources execute independently: a user hook failure must not abort
-/// project hooks. The flat input already lists user steps before project steps,
-/// so contiguous chunks suffice.
+/// Each source runs as its own pipeline, in the background and in the
+/// foreground: a user hook failure must not abort project hooks. The flat input
+/// already lists user steps before project steps, so contiguous chunks suffice.
 fn into_source_groups(flat: Vec<SourcedStep>) -> Vec<Vec<SourcedStep>> {
     let mut groups: Vec<Vec<SourcedStep>> = Vec::new();
     for step in flat {
@@ -594,14 +477,24 @@ fn spawn_hook_pipeline_quiet(repo: &Repository, pipeline: PendingPipeline) -> an
 
     let hook_log = HookLog::hook(source, hook_type, "runner");
     let log_label = format!("{hook_type} {source} runner");
+    // The runner and its steps share the commit captured at preparation.
+    let head = spec
+        .steps
+        .iter()
+        .flat_map(|step| step.commands())
+        .next()
+        .and_then(|cmd| cmd.hook_head.as_deref());
 
     if let Err(err) = spawn_detached_exec(
         repo,
         &spec.worktree_path,
         &wt_bin,
         &["hook", "run-pipeline"],
-        &spec.branch,
-        &hook_log,
+        LogTarget {
+            kind: &hook_log,
+            branch: &spec.branch,
+            head,
+        },
         &spec_json,
     ) {
         eprintln!(
@@ -650,12 +543,13 @@ pub(crate) fn sourced_steps_to_foreground(
                 redirect_stdout_to_stderr,
                 error_wrapper,
                 directives,
+                prefixes: None,
             }
         })
         .collect()
 }
 
-/// Run user and project hooks for a given hook type in the foreground.
+/// Run prepared hook steps in the foreground.
 ///
 /// Used directly only by the `wt hook <type>` path, which intentionally
 /// leaves errors unwrapped (the user explicitly asked for the hooks; the
@@ -670,40 +564,108 @@ pub(crate) fn sourced_steps_to_foreground(
 /// Returns whether any hook ran.
 pub(crate) fn run_hooks_foreground(
     ctx: &CommandContext,
-    user_config: Option<&CommandConfig>,
-    project_config: Option<&CommandConfig>,
+    sourced_steps: Vec<SourcedStep>,
     hook_type: HookType,
-    extra_vars: &[(&str, &str)],
-    name_filters: &[String],
-    failure_strategy: FailureStrategy,
 ) -> anyhow::Result<bool> {
-    let sourced_steps = prepare_and_check(
-        ctx,
-        user_config,
-        project_config,
-        hook_type,
-        extra_vars,
-        name_filters,
-    )?;
-
     if sourced_steps.is_empty() {
         return Ok(false);
     }
+    let steps = foreground_hook_steps(ctx, sourced_steps, hook_type);
+    execute_pipeline_foreground(&steps, ctx.repo, ctx.worktree_path)?;
+    Ok(true)
+}
 
+fn foreground_hook_steps(
+    ctx: &CommandContext,
+    sourced_steps: Vec<SourcedStep>,
+    hook_type: HookType,
+) -> Vec<ForegroundStep> {
     let kind = PipelineKind::Hook {
         hook_type,
         display_path: crate::output::pre_hook_display_path(ctx.worktree_path)
             .map(Path::to_path_buf),
     };
-    let foreground_steps = sourced_steps_to_foreground(sourced_steps, &kind, ctx.stdin);
+    sourced_steps_to_foreground(sourced_steps, &kind, ctx.stdin)
+}
 
-    execute_pipeline_foreground(
-        &foreground_steps,
-        ctx.repo,
-        ctx.worktree_path,
-        failure_strategy,
-    )?;
-    Ok(true)
+/// Run `post-*` hooks inline, for `wt hook post-* --foreground`.
+///
+/// The same steps run as in the background run, where each source is its own
+/// pipeline and the two run at the same time: a failing step stops the rest
+/// of its source's pipeline, and the other source's steps still run. A source
+/// can run indefinitely, such as a dev server, so neither waits for the other.
+/// With both sources running, every line of output carries its command's
+/// label, and no command reads wt's stdin. Each failure prints as it
+/// happens, and the command fails once every source has finished. A signal wt
+/// receives cancels both.
+pub(crate) fn run_post_hooks_foreground(
+    ctx: &CommandContext,
+    sourced_steps: Vec<SourcedStep>,
+    hook_type: HookType,
+) -> anyhow::Result<()> {
+    let sources = into_source_groups(sourced_steps);
+    if sources.len() < 2 {
+        return run_hooks_foreground(ctx, sources.into_iter().flatten().collect(), hook_type)
+            .map(drop);
+    }
+
+    let mut pipelines: Vec<Vec<ForegroundStep>> = sources
+        .into_iter()
+        .map(|steps| foreground_hook_steps(ctx, steps, hook_type))
+        .collect();
+    // One set of prefixes across both sources, so their columns align and
+    // each command keeps its own color.
+    let mut prefixes = render_prefixes(
+        pipelines
+            .iter()
+            .flatten()
+            .flat_map(|step| step.step.commands())
+            .map(|cmd| cmd.label.as_str()),
+    )
+    .into_iter();
+    for step in pipelines.iter_mut().flatten() {
+        let count = step.step.commands().len();
+        step.prefixes = Some(prefixes.by_ref().take(count).collect());
+    }
+
+    let run = |steps: &Vec<ForegroundStep>| {
+        let result = execute_pipeline_foreground(steps, ctx.repo, ctx.worktree_path);
+        if let Err(error) = &result
+            && error.cancellation_signal().is_none()
+        {
+            crate::print_command_error(error);
+        }
+        result
+    };
+    let results: Vec<anyhow::Result<()>> = if super::force_serial_concurrent() {
+        pipelines.iter().map(run).collect()
+    } else {
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = pipelines
+                .iter()
+                .map(|steps| scope.spawn(|| run(steps)))
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| {
+                    handle
+                        .join()
+                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                })
+                .collect()
+        })
+    };
+
+    // A signal wt received cancels the run, even when a source had already
+    // failed and printed its failure. Each failure left is a step's own.
+    #[cfg(unix)]
+    worktrunk::signal_forwarder::check_cancelled()?;
+    let failures: Vec<_> = results.into_iter().filter_map(Result::err).collect();
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(WorktrunkError::already_displayed(failures))
+    }
 }
 
 /// Run a single hook type in the foreground for an operation (merge, switch,
@@ -724,24 +686,22 @@ pub(crate) fn execute_hook(
     ctx: &CommandContext,
     hook_type: HookType,
     extra_vars: &[(&str, &str)],
-    failure_strategy: FailureStrategy,
 ) -> anyhow::Result<bool> {
     let project_config = ctx.repo.load_project_config()?;
     let user_hooks = ctx.config.hooks(ctx.project_id().as_ref());
-    run_hooks_foreground(
-        ctx,
+    let selected = selected_hook_configs(
         user_hooks.get(hook_type),
         project_config.as_ref().and_then(|c| c.hooks.get(hook_type)),
-        hook_type,
-        extra_vars,
         &[],
-        failure_strategy,
-    )
-    .map_err(add_hook_skip_hint)
+    );
+    prepare_selected(&selected, ctx, extra_vars, hook_type)
+        .and_then(|steps| run_hooks_foreground(ctx, steps, hook_type))
+        .map_err(add_hook_skip_hint)
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::hook_filter::ParsedFilter;
     use super::*;
 
     #[test]

@@ -1,7 +1,8 @@
 name: test setup
 description: |
-  Cargo test tooling, rust-cache, and the shells our PTY tests exercise.
-  Used by the test matrix and the cargo-affected jobs (which add their own
+  Cargo test tooling, rust-cache, the shells our PTY tests exercise, and a
+  fast temp directory on Windows. Used by the test, full-tests, fast-checks,
+  release-target and cargo-affected jobs (the last add their own
   cargo-affected + llvm-tools steps after this).
 
 inputs:
@@ -30,7 +31,7 @@ runs:
       uses: baptiste0928/cargo-install@v3
       with:
         crate: cargo-nextest
-        version: "=0.9.152"
+        version: "=0.9.154"
 
     - name: 💰 Cache
       uses: Swatinem/rust-cache@v2
@@ -60,13 +61,21 @@ runs:
       shell: bash
       # Bounded like tend-setup's copy, which explains the flags: a wedged
       # mirror otherwise holds the job, and every session polling the PR, to
-      # GitHub's 360-minute cap.
+      # GitHub's 360-minute cap. It also explains dropping the image's
+      # non-Ubuntu apt sources.
       run: |
+        sudo find /etc/apt/sources.list.d -type f ! -name ubuntu.sources -delete
         sudo timeout -k 30 300 apt-get update
         sudo timeout -k 30 300 apt-get install -y zsh fish
 
     - name: Install shells (fish) - macOS
-      if: runner.os == 'macOS'
+      # Apple Silicon only. Homebrew stopped building bottles for Intel macOS,
+      # so on `macos-26-intel` an updated fish formula builds itself and ~16
+      # dependencies (llvm among them) from source and holds the job to
+      # GitHub's 360-minute cap. The only Intel job, nightly's
+      # `release-target (x86_64-apple-darwin)`, runs without the
+      # `shell-integration-tests` feature, so it never spawns fish.
+      if: runner.os == 'macOS' && runner.arch == 'ARM64'
       shell: bash
       run: |
         brew install fish
@@ -76,4 +85,13 @@ runs:
       if: runner.os != 'Windows'
       uses: hustcer/setup-nu@v3
       with:
-        version: '0.117.0'
+        version: '0.118.0'
+
+    - name: "Use fast D: drive for temp files (Windows)"
+      # TEMP/TMP apply to the job's later steps, which is where the tests run.
+      if: runner.os == 'Windows'
+      shell: pwsh
+      run: |
+        New-Item -ItemType Directory -Force -Path "D:\tmp" | Out-Null
+        echo "TEMP=D:\tmp" >> $env:GITHUB_ENV
+        echo "TMP=D:\tmp" >> $env:GITHUB_ENV

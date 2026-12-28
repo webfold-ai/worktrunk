@@ -88,6 +88,7 @@ squash = true
 
 [step.copy-ignored]
 exclude = [".conductor/"]
+reflink-only = true
 
 [post-start]
 run = "npm install"
@@ -309,8 +310,7 @@ fn test_list_config_columns_from_toml_array() {
     let absent: ListConfig = toml::from_str("full = true").unwrap();
     assert!(absent.columns.is_empty());
 
-    // TODO(list-columns-env): the env overlay can only deliver a scalar, so the
-    // string form is rejected until env-var support lands (see ListConfig::columns).
+    // A comma-separated string is not a list.
     let from_string: Result<ListConfig, _> = toml::from_str(r#"columns = "branch,ci""#);
     assert!(from_string.is_err());
 }
@@ -500,6 +500,75 @@ fn test_worktrunk_config_format_path_owner_uses_full_namespace() {
         .unwrap();
 
     assert_eq!(path, "group/subgroup/myrepo/feature/branch");
+}
+
+/// Only a missing remote's variables make a `project-config` template name no
+/// file. Any other render failure errors, with or without a remote, and
+/// `{{ branch }}` isn't among the variables because the file is per
+/// repository.
+#[test]
+fn test_project_config_path_render_errors() {
+    let config = |template: &str| UserConfig {
+        project_config: Some(template.to_string()),
+        ..Default::default()
+    };
+    let without_remote = TestRepo::with_initial_commit();
+    let mut with_remote = TestRepo::with_initial_commit();
+    with_remote.setup_remote("main");
+    with_remote.run_git(&[
+        "remote",
+        "set-url",
+        "origin",
+        "git@github.com:acme/widget.git",
+    ]);
+
+    let errors = [
+        config("{{ branch }}.toml").project_config_path(&without_remote.repo),
+        config("{{ owner }}/{{ branch }}.toml").project_config_path(&with_remote.repo),
+        // Without a remote, the remote's variables don't excuse another error
+        // in the same template, whichever fails first.
+        config("{{ owner }}/{{ branch }}.toml").project_config_path(&without_remote.repo),
+        config("{{ branch }}/{{ owner }}.toml").project_config_path(&without_remote.repo),
+        config("{{ owner | nosuch }}.toml").project_config_path(&without_remote.repo),
+    ]
+    .map(|result| result.unwrap_err().to_string());
+
+    insta::assert_snapshot!(errors.join("\n"), @"
+    Failed to expand project-config: undefined variable branch @ line 1
+    Failed to expand project-config: undefined variable branch @ line 1
+    Failed to expand project-config: undefined variable owner @ line 1
+    Failed to expand project-config: undefined variable branch @ line 1
+    Failed to expand project-config: unknown filter: filter nosuch is unknown @ line 1
+    ");
+
+    assert_eq!(
+        config("{{ owner }}/{{ remote_repo }}.toml")
+            .project_config_path(&without_remote.repo)
+            .unwrap(),
+        None
+    );
+}
+
+/// A template that supplies a default for the remote's variables names its
+/// own fallback file in a repository without a remote.
+#[test]
+fn test_project_config_path_remote_default() {
+    let test = TestRepo::with_initial_commit();
+    let config = UserConfig {
+        project_config: Some("private/{{ owner | default('local') }}.toml".to_string()),
+        ..Default::default()
+    };
+
+    assert_eq!(
+        config.project_config_path(&test.repo).unwrap(),
+        Some(
+            test.repo
+                .repo_path()
+                .unwrap()
+                .join("private")
+                .join("local.toml")
+        )
+    );
 }
 
 #[test]
@@ -1540,9 +1609,11 @@ fn test_copy_ignored_config_merges_global_and_project() {
         r#"
 [step.copy-ignored]
 exclude = [".conductor/", ".entire/"]
+reflink-only = true
 
 [projects."github.com/user/repo".step.copy-ignored]
 exclude = [".repo-local/", ".entire/"]
+reflink-only = false
 "#,
     )
     .unwrap();
@@ -1555,19 +1626,73 @@ exclude = [".repo-local/", ".entire/"]
     ];
 
     assert_eq!(config.copy_ignored(None).exclude, expected_global);
+    assert!(config.copy_ignored(None).reflink_only());
     assert_eq!(
         config
             .copy_ignored(Some(&ProjectId::from(project_id)))
             .exclude,
         expected_merged.clone()
     );
-    assert_eq!(
+    assert!(
+        !config
+            .copy_ignored(Some(&ProjectId::from(project_id)))
+            .reflink_only()
+    );
+
+    // An unrelated project inherits the global reflink-only = true, and an empty
+    // config defaults to false.
+    assert!(
         config
-            .resolved(Some(&ProjectId::from(project_id)))
-            .step
-            .copy_ignored()
-            .exclude,
-        expected_merged
+            .copy_ignored(Some(&ProjectId::from("github.com/other/repo")))
+            .reflink_only()
+    );
+    assert!(!UserConfig::default().copy_ignored(None).reflink_only());
+}
+
+#[test]
+fn test_copy_ignored_include_most_specific_wins() {
+    let config = UserConfig::load_from_str(
+        r#"
+[step.copy-ignored]
+include = ["target/", ".env"]
+
+[projects."github.com/user/repo".step.copy-ignored]
+include = []
+
+[projects."github.com/user/other".step.copy-ignored]
+exclude = [".cache/"]
+"#,
+    )
+    .unwrap();
+
+    let include = |project: Option<&str>| {
+        config
+            .copy_ignored(project.map(ProjectId::from).as_ref())
+            .include
+    };
+    let global = Some(vec!["target/".to_string(), ".env".to_string()]);
+    assert_eq!(include(None), global);
+    // A project entry replaces the global list rather than adding to it, and an
+    // empty list survives as "select nothing" instead of falling back.
+    assert_eq!(include(Some("github.com/user/repo")), Some(Vec::new()));
+    // An entry without `include` inherits the global one.
+    assert_eq!(include(Some("github.com/user/other")), global);
+    assert_eq!(UserConfig::default().copy_ignored(None).include, None);
+
+    // User config replaces project config's list in the resolved config.
+    let project = CopyIgnoredConfig {
+        include: Some(vec!["node_modules/".to_string()]),
+        ..Default::default()
+    };
+    assert_eq!(
+        project.merged_with(&config.copy_ignored(None)).include,
+        global
+    );
+    assert_eq!(
+        project
+            .merged_with(&UserConfig::default().copy_ignored(None))
+            .include,
+        Some(vec!["node_modules/".to_string()])
     );
 }
 
@@ -2315,7 +2440,7 @@ fn test_cli_override_array_replaces_not_appends() {
     let (table, warnings) = apply_overrides(base, &["step.copy-ignored.exclude = [\"x\"]"]);
     assert!(warnings.is_empty());
     let config: UserConfig = toml::Value::Table(table).try_into().unwrap();
-    assert_eq!(config.step.copy_ignored().exclude, vec!["x".to_string()]);
+    assert_eq!(config.copy_ignored(None).exclude, vec!["x".to_string()]);
 }
 
 #[test]
@@ -2413,6 +2538,45 @@ fn test_try_parse_value() {
         try_parse_value("hello"),
         toml::Value::String("hello".into())
     );
+}
+
+#[test]
+fn test_env_array_override() {
+    let apply = |name: &str, path: &[&str], value: &str| {
+        let var = super::EnvVar {
+            name: name.into(),
+            segments: path.iter().map(|s| s.to_string()).collect(),
+            typed_value: super::try_parse_value(value),
+            raw_value: value.into(),
+        };
+        let mut table = "[list]\ncolumns = [\"path\"]\n".parse().unwrap();
+        let mut warnings = Vec::new();
+        UserConfig::apply_env_vars(&[var], &mut table, &mut warnings).unwrap();
+        (loaded(table), warnings.len())
+    };
+    let columns = |value| {
+        let (config, warnings) = apply("WORKTRUNK__LIST__COLUMNS", &["list", "columns"], value);
+        (config.list.columns, warnings)
+    };
+
+    // A list setting takes the config file's array, replacing the lower layer.
+    assert_eq!(
+        columns(r#"["branch", "ci"]"#),
+        (vec!["branch".into(), "ci".into()], 0)
+    );
+    // Anything else is rejected with a warning.
+    for value in ["branch,ci", r#"["branch""#, "[1]", "[\"a\"]\nb = 1"] {
+        assert_eq!(columns(value), (vec!["path".into()], 1), "{value}");
+    }
+
+    // A setting that accepts text keeps it, even where it reads as an array:
+    // this hook is a shell test.
+    let value = r#"[ "$CI" ]"#;
+    let (config, warnings) = apply("WORKTRUNK_PRE_MERGE", &["pre-merge"], value);
+    assert_eq!(warnings, 0);
+    let hook = config.hooks.pre_merge.unwrap();
+    let templates: Vec<_> = hook.commands().map(|c| c.template.as_str()).collect();
+    assert_eq!(templates, [value]);
 }
 
 // =========================================================================
@@ -2616,6 +2780,26 @@ exclude = ["project-pattern"]
         config.copy_ignored(Some(&ProjectId::from(PROJECT))).exclude,
         ["cli-pattern", "project-pattern"]
     );
+}
+
+#[test]
+fn test_config_set_overrides_project_reflink_only_while_keeping_exclude() {
+    // `step.copy-ignored.exclude` composes across layers while `reflink-only`
+    // is a scalar override, so `--config-set 'step.copy-ignored.reflink-only = false'`
+    // must displace the project entry's `reflink-only = true` without dropping
+    // its `exclude` patterns.
+    let base = base_with_project(
+        r#"[projects."github.com/owner/repo".step.copy-ignored]
+exclude = ["project-pattern"]
+reflink-only = true
+"#,
+    );
+    let (table, warnings) = apply_overrides(base, &["step.copy-ignored.reflink-only = false"]);
+    assert!(warnings.is_empty());
+    let config = loaded(table);
+    let copy_ignored = config.copy_ignored(Some(&ProjectId::from(PROJECT)));
+    assert!(!copy_ignored.reflink_only());
+    assert_eq!(copy_ignored.exclude, ["project-pattern"]);
 }
 
 #[test]
@@ -3288,28 +3472,6 @@ post-switch = "repo-setup"
         .map(|c| c.template.as_str())
         .collect();
     assert_eq!(commands, vec!["host-setup", "repo-setup"]);
-}
-
-#[test]
-fn test_forge_hostname_from_a_pattern_entry() {
-    let config = UserConfig::load_from_str(
-        r#"
-[projects."work/*".forge]
-platform = "github"
-hostname = "github.company.example"
-"#,
-    )
-    .unwrap();
-
-    assert_eq!(
-        config.forge_platform(Some(&ProjectId::from("work/owner/repo"))),
-        Some("github")
-    );
-    assert_eq!(
-        config.forge_hostname(Some(&ProjectId::from("work/owner/repo"))),
-        Some("github.company.example")
-    );
-    assert_eq!(config.forge_hostname(None), None);
 }
 
 /// Invalid scalar overrides must not erase unrelated environment values.

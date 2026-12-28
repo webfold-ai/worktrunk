@@ -8,24 +8,28 @@
 //! logic, only a per-kind LRU size bound to prevent unbounded growth.
 //!
 //! Layout: `.git/wt/cache/{kind}/{key}.json` where `kind` is one of
-//! `merge-tree-conflicts`, `merge-add-probe`, `is-ancestor`,
-//! `has-added-changes`, `diff-stats`, `ahead-behind`, or `merge-base`.
+//! `merge-tree`, `merge-add-probe`, `is-ancestor`, `has-added-changes`,
+//! `diff-stats`, `ahead-behind`, or `merge-base`.
 //! Symmetric kinds sort the SHA pair so `(A, B)` and `(B, A)` hit the same
 //! entry; asymmetric kinds preserve ordering. See [`crate::cache`] for
 //! read/write/clear mechanics, torn-write semantics, and the
 //! user-initiated clear error policy.
 
+use std::path::{Path, PathBuf};
+
 use super::Repository;
 use super::integration::MergeProbeResult;
 use crate::cache;
 use crate::git::LineDiff;
+use crate::git::merge_tree_probe::MergeTreeOutcome;
 
 /// Maximum cached entries per task kind before the LRU sweep removes the
-/// oldest entries. 5000 entries × ~80 bytes ≈ 400 KB per kind — small
-/// enough to ignore, large enough to cover years of typical use.
+/// oldest entries. Each entry is its own small file, so a full kind occupies
+/// 5000 filesystem blocks (~20 MB at 4 KiB) — large enough to cover years of
+/// typical use.
 const MAX_ENTRIES_PER_KIND: usize = 5000;
 
-const KIND_MERGE_TREE_CONFLICTS: &str = "merge-tree-conflicts";
+const KIND_MERGE_TREE: &str = "merge-tree";
 const KIND_MERGE_ADD_PROBE: &str = "merge-add-probe";
 const KIND_IS_ANCESTOR: &str = "is-ancestor";
 const KIND_HAS_ADDED_CHANGES: &str = "has-added-changes";
@@ -33,9 +37,9 @@ const KIND_DIFF_STATS: &str = "diff-stats";
 const KIND_AHEAD_BEHIND: &str = "ahead-behind";
 const KIND_MERGE_BASE: &str = "merge-base";
 
-/// All cache kind identifiers, used by [`clear_all`].
+/// All cache kind identifiers in use, cleared by [`clear_all`].
 const ALL_KINDS: &[&str] = &[
-    KIND_MERGE_TREE_CONFLICTS,
+    KIND_MERGE_TREE,
     KIND_MERGE_ADD_PROBE,
     KIND_IS_ANCESTOR,
     KIND_HAS_ADDED_CHANGES,
@@ -43,6 +47,11 @@ const ALL_KINDS: &[&str] = &[
     KIND_AHEAD_BEHIND,
     KIND_MERGE_BASE,
 ];
+
+/// Kinds earlier releases wrote and nothing reads any more. Their entries
+/// stay on disk until the user clears state, so [`clear_all`] and
+/// [`count_all`] still cover them.
+const RETIRED_KINDS: &[&str] = &["merge-tree-conflicts", "merge-add-stats"];
 
 /// Build a symmetric filename from a SHA pair (order-independent).
 fn symmetric_key(sha1: &str, sha2: &str) -> String {
@@ -58,25 +67,28 @@ fn asymmetric_key(first: &str, second: &str) -> String {
     format!("{first}-{second}.json")
 }
 
-// merge-tree conflicts (symmetric)
+// merge-tree (asymmetric)
 
-/// Look up a cached `has_merge_conflicts_by_sha(sha1, sha2)` result.
+/// Look up the outcome a [`crate::git::merge_tree_probe::probe`] recorded for
+/// `git merge-tree --write-tree <a> <b>`, `b` being its cache key.
 ///
-/// The key is order-independent: `(A, B)` and `(B, A)` hit the same entry.
-pub(super) fn merge_conflicts(repo: &Repository, sha1: &str, sha2: &str) -> Option<bool> {
-    cache::read(repo, KIND_MERGE_TREE_CONFLICTS, &symmetric_key(sha1, sha2))
+/// Asymmetric: the outcome's line counts measure the merged tree against `a`.
+pub(super) fn merge_tree(repo: &Repository, a: &str, b: &str) -> Option<MergeTreeOutcome> {
+    cache::read(repo, KIND_MERGE_TREE, &asymmetric_key(a, b))
 }
 
-/// Store a `has_merge_conflicts_by_sha(sha1, sha2)` result, triggering an LRU
-/// sweep if the per-kind entry bound is exceeded.
-pub(super) fn put_merge_conflicts(repo: &Repository, sha1: &str, sha2: &str, value: bool) {
-    cache::write_with_lru(
-        repo,
-        KIND_MERGE_TREE_CONFLICTS,
-        &symmetric_key(sha1, sha2),
-        &value,
-        MAX_ENTRIES_PER_KIND,
-    );
+/// Directory holding the recorded merge-tree outcomes.
+pub(crate) fn merge_tree_dir(repo: &Repository) -> PathBuf {
+    cache::cache_dir(repo, KIND_MERGE_TREE)
+}
+
+/// Record a merge-tree outcome in a directory from [`merge_tree_dir`],
+/// triggering an LRU sweep if the per-kind entry bound is exceeded. Takes the
+/// directory so the merge-tree supervisor needn't discover the repository (see
+/// [`crate::git::merge_tree_probe`]).
+pub(crate) fn put_merge_tree_in(dir: &Path, a: &str, b: &str, outcome: &MergeTreeOutcome) {
+    cache::write_json(&dir.join(asymmetric_key(a, b)), outcome);
+    cache::sweep_lru(dir, MAX_ENTRIES_PER_KIND);
 }
 
 // merge-add probe (asymmetric)
@@ -268,7 +280,7 @@ pub(super) fn put_merge_base(repo: &Repository, sha1: &str, sha2: &str, value: &
 /// missing-dir / concurrent-removal / error-propagation semantics.
 pub fn clear_all(repo: &Repository) -> anyhow::Result<usize> {
     let mut cleared = 0;
-    for kind in ALL_KINDS {
+    for kind in ALL_KINDS.iter().chain(RETIRED_KINDS) {
         cleared += cache::clear_json_files(&cache::cache_dir(repo, kind))?;
     }
     Ok(cleared)
@@ -281,6 +293,7 @@ pub fn clear_all(repo: &Repository) -> anyhow::Result<usize> {
 pub fn count_all(repo: &Repository) -> usize {
     ALL_KINDS
         .iter()
+        .chain(RETIRED_KINDS)
         .map(|kind| cache::count_json_files(&cache::cache_dir(repo, kind)))
         .sum()
 }
@@ -312,22 +325,36 @@ mod tests {
 
     // Round-trip file I/O
 
+    fn clean() -> MergeTreeOutcome {
+        MergeTreeOutcome::Clean {
+            tree: "tttt".to_string(),
+            diff: Some(LineDiff {
+                added: 1,
+                deleted: 0,
+            }),
+        }
+    }
+
     #[test]
-    fn test_merge_conflicts_roundtrip() {
+    fn test_merge_tree_roundtrip() {
         let test = TestRepo::with_initial_commit();
         let repo = Repository::at(test.root_path()).unwrap();
+        let dir = merge_tree_dir(&repo);
 
-        assert_eq!(merge_conflicts(&repo, "aaaa", "bbbb"), None);
+        assert_eq!(merge_tree(&repo, "aaaa", "bbbb"), None);
 
-        put_merge_conflicts(&repo, "aaaa", "bbbb", true);
-        assert_eq!(merge_conflicts(&repo, "aaaa", "bbbb"), Some(true));
+        put_merge_tree_in(&dir, "aaaa", "bbbb", &clean());
+        assert_eq!(merge_tree(&repo, "aaaa", "bbbb"), Some(clean()));
 
-        // Symmetric: swapped args hit the same entry
-        assert_eq!(merge_conflicts(&repo, "bbbb", "aaaa"), Some(true));
+        // Asymmetric: the line counts are measured against the first commit
+        assert_eq!(merge_tree(&repo, "bbbb", "aaaa"), None);
 
         // Overwrite with a new value
-        put_merge_conflicts(&repo, "aaaa", "bbbb", false);
-        assert_eq!(merge_conflicts(&repo, "aaaa", "bbbb"), Some(false));
+        put_merge_tree_in(&dir, "aaaa", "bbbb", &MergeTreeOutcome::Conflict);
+        assert_eq!(
+            merge_tree(&repo, "aaaa", "bbbb"),
+            Some(MergeTreeOutcome::Conflict)
+        );
     }
 
     #[test]
@@ -353,7 +380,7 @@ mod tests {
         let test = TestRepo::with_initial_commit();
         let repo = Repository::at(test.root_path()).unwrap();
 
-        put_merge_conflicts(&repo, "aaaa", "bbbb", true);
+        put_merge_tree_in(&merge_tree_dir(&repo), "aaaa", "bbbb", &clean());
         // Same SHA pair in a different kind is a separate entry
         assert_eq!(merge_add_probe(&repo, "aaaa", "bbbb"), None);
     }
@@ -363,13 +390,16 @@ mod tests {
         let test = TestRepo::with_initial_commit();
         let repo = Repository::at(test.root_path()).unwrap();
 
-        put_merge_conflicts(&repo, "aaaa", "bbbb", true);
+        let dir = merge_tree_dir(&repo);
+        put_merge_tree_in(&dir, "aaaa", "bbbb", &clean());
 
-        let path =
-            cache::cache_dir(&repo, KIND_MERGE_TREE_CONFLICTS).join(symmetric_key("aaaa", "bbbb"));
-        fs::write(&path, "not valid json {{{").unwrap();
+        fs::write(
+            dir.join(asymmetric_key("aaaa", "bbbb")),
+            "not valid json {{{",
+        )
+        .unwrap();
 
-        assert_eq!(merge_conflicts(&repo, "aaaa", "bbbb"), None);
+        assert_eq!(merge_tree(&repo, "aaaa", "bbbb"), None);
     }
 
     // Cache consultation by has_merge_conflicts
@@ -398,14 +428,14 @@ mod tests {
         );
 
         // Tamper with the cache file to return the wrong answer
-        let dir = cache::cache_dir(&repo, KIND_MERGE_TREE_CONFLICTS);
+        let dir = merge_tree_dir(&repo);
         let entries: Vec<_> = fs::read_dir(&dir)
             .unwrap()
             .filter_map(|e| e.ok())
             .filter(|e| e.file_name().to_str().is_some_and(|s| s.ends_with(".json")))
             .collect();
         assert_eq!(entries.len(), 1, "exactly one cache entry expected");
-        fs::write(entries[0].path(), "true").unwrap();
+        put_merge_tree_in(&dir, &main_sha, &feature_sha, &MergeTreeOutcome::Conflict);
 
         // Second call on a fresh Repository reads the tampered value from the
         // persistent cache.
@@ -436,9 +466,10 @@ mod tests {
         let result = repo
             .has_merge_conflicts_by_tree_with_base_sha(&main_sha, &branch_head, &tree_sha)
             .unwrap();
+        assert!(!result, "a staged new file merges cleanly");
 
         // Verify the cache entry uses the composite key
-        let dir = cache::cache_dir(&repo, KIND_MERGE_TREE_CONFLICTS);
+        let dir = merge_tree_dir(&repo);
         let entries: Vec<_> = fs::read_dir(&dir)
             .unwrap()
             .filter_map(|e| e.ok())
@@ -453,14 +484,14 @@ mod tests {
         );
 
         // Tamper with the cache and verify a fresh repo reads the tampered value
-        let tampered = !result;
+        let tampered = MergeTreeOutcome::Conflict;
         fs::write(entries[0].path(), serde_json::to_string(&tampered).unwrap()).unwrap();
 
         let repo2 = Repository::at(test.root_path()).unwrap();
         let cached = repo2
             .has_merge_conflicts_by_tree_with_base_sha(&main_sha, &branch_head, &tree_sha)
             .unwrap();
-        assert_eq!(cached, tampered, "should read tampered value from cache");
+        assert!(cached, "should read the tampered conflict from the cache");
     }
 
     #[test]
@@ -789,13 +820,139 @@ mod tests {
         assert_eq!(cached.deleted, 888);
     }
 
+    /// Squash-merge `feature` into `main`, then land unrelated work on `main`.
+    /// Returns `(main_sha, feature_sha)`.
+    fn squash_merged_fixture(test: &TestRepo) -> (String, String) {
+        fs::write(test.root_path().join("f.txt"), "a\n").unwrap();
+        test.run_git(&["add", "f.txt"]);
+        test.run_git(&["commit", "-m", "Base"]);
+        test.run_git(&["checkout", "-b", "feature"]);
+        fs::write(test.root_path().join("f.txt"), "a\nb\nc\n").unwrap();
+        test.run_git(&["commit", "-am", "Feature"]);
+        test.run_git(&["checkout", "main"]);
+        test.run_git(&["merge", "--squash", "feature"]);
+        test.run_git(&["commit", "-m", "Squash feature"]);
+        fs::write(test.root_path().join("other.txt"), "x\n").unwrap();
+        test.run_git(&["add", "other.txt"]);
+        test.run_git(&["commit", "-m", "Unrelated"]);
+        (
+            test.git_output(&["rev-parse", "main"]),
+            test.git_output(&["rev-parse", "feature"]),
+        )
+    }
+
+    #[test]
+    fn test_merge_add_diff_stats_measures_merged_tree_and_records_it() {
+        let test = TestRepo::with_initial_commit();
+        let (main_sha, feature_sha) = squash_merged_fixture(&test);
+
+        let repo = Repository::at(test.root_path()).unwrap();
+        // The three-dot diff still reports the squashed branch's own lines.
+        let three_dot = repo
+            .branch_diff_stats_by_sha(&main_sha, &feature_sha)
+            .unwrap();
+        assert_eq!((three_dot.added, three_dot.deleted), (2, 0));
+        // Merging it would add nothing.
+        let merge_add = repo
+            .merge_add_diff_stats_by_sha(&main_sha, &feature_sha)
+            .unwrap();
+        assert!(merge_add.is_empty(), "{merge_add:?}");
+        assert_eq!(
+            merge_tree(&repo, &main_sha, &feature_sha),
+            Some(MergeTreeOutcome::Clean {
+                tree: test.git_output(&["rev-parse", "main^{tree}"]),
+                diff: Some(merge_add),
+            })
+        );
+    }
+
+    #[test]
+    fn test_merge_add_diff_stats_falls_back_to_three_dot_on_conflict() {
+        let test = TestRepo::with_initial_commit();
+        fs::write(test.root_path().join("f.txt"), "a\n").unwrap();
+        test.run_git(&["add", "f.txt"]);
+        test.run_git(&["commit", "-m", "Base"]);
+        test.run_git(&["checkout", "-b", "feature"]);
+        fs::write(test.root_path().join("f.txt"), "feature\nb\n").unwrap();
+        test.run_git(&["commit", "-am", "Feature"]);
+        test.run_git(&["checkout", "main"]);
+        fs::write(test.root_path().join("f.txt"), "main\n").unwrap();
+        test.run_git(&["commit", "-am", "Main"]);
+        let main_sha = test.git_output(&["rev-parse", "main"]);
+        let feature_sha = test.git_output(&["rev-parse", "feature"]);
+
+        let repo = Repository::at(test.root_path()).unwrap();
+        let stats = repo
+            .merge_add_diff_stats_by_sha(&main_sha, &feature_sha)
+            .unwrap();
+        assert_eq!(
+            stats,
+            repo.branch_diff_stats_by_sha(&main_sha, &feature_sha)
+                .unwrap()
+        );
+        assert_eq!((stats.added, stats.deleted), (2, 1));
+    }
+
+    #[test]
+    fn test_merge_add_diff_stats_orphan_is_empty() {
+        let test = TestRepo::with_initial_commit();
+        test.run_git(&["checkout", "--orphan", "orphan"]);
+        fs::write(test.root_path().join("orphan.txt"), "o\n").unwrap();
+        test.run_git(&["add", "orphan.txt"]);
+        test.run_git(&["commit", "-m", "Orphan"]);
+        let main_sha = test.git_output(&["rev-parse", "main"]);
+        let orphan_sha = test.git_output(&["rev-parse", "orphan"]);
+
+        let repo = Repository::at(test.root_path()).unwrap();
+        assert!(
+            repo.merge_add_diff_stats_by_sha(&main_sha, &orphan_sha)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn test_merge_add_diff_stats_sparse_checkout_filters_and_skips_cache() {
+        let test = TestRepo::with_initial_commit();
+        fs::create_dir_all(test.root_path().join("visible")).unwrap();
+        fs::create_dir_all(test.root_path().join("hidden")).unwrap();
+        fs::write(test.root_path().join("visible/v.txt"), "v\n").unwrap();
+        fs::write(test.root_path().join("hidden/h.txt"), "h\n").unwrap();
+        test.run_git(&["add", "."]);
+        test.run_git(&["commit", "-m", "Base"]);
+        test.run_git(&["checkout", "-b", "feature"]);
+        fs::write(test.root_path().join("visible/v.txt"), "v\nv2\n").unwrap();
+        fs::write(test.root_path().join("hidden/h.txt"), "h\nh2\nh3\n").unwrap();
+        test.run_git(&["commit", "-am", "Feature"]);
+        test.run_git(&["checkout", "main"]);
+        let main_sha = test.git_output(&["rev-parse", "main"]);
+        let feature_sha = test.git_output(&["rev-parse", "feature"]);
+        test.run_git(&["sparse-checkout", "init", "--cone"]);
+        test.run_git(&["sparse-checkout", "set", "visible"]);
+
+        let repo = Repository::at(test.root_path()).unwrap();
+        let stats = repo
+            .merge_add_diff_stats_by_sha(&main_sha, &feature_sha)
+            .unwrap();
+        assert_eq!((stats.added, stats.deleted), (1, 0), "only visible/ counts");
+
+        // The recorded outcome counts every path, so a later run measures again.
+        let repo2 = Repository::at(test.root_path()).unwrap();
+        assert_eq!(
+            repo2
+                .merge_add_diff_stats_by_sha(&main_sha, &feature_sha)
+                .unwrap(),
+            stats
+        );
+    }
+
     #[test]
     fn test_clear_all_covers_all_kinds() {
         let test = TestRepo::with_initial_commit();
         let repo = Repository::at(test.root_path()).unwrap();
 
         // Populate one entry in each kind
-        put_merge_conflicts(&repo, "a", "b", true);
+        put_merge_tree_in(&merge_tree_dir(&repo), "a", "b", &clean());
         put_merge_add_probe(
             &repo,
             "a",
@@ -823,13 +980,28 @@ mod tests {
         assert_eq!(cleared, 7, "should clear one entry per kind");
 
         // All kinds should be empty
-        assert_eq!(merge_conflicts(&repo, "a", "b"), None);
+        assert_eq!(merge_tree(&repo, "a", "b"), None);
         assert_eq!(merge_add_probe(&repo, "a", "b"), None);
         assert_eq!(is_ancestor(&repo, "a", "b"), None);
         assert_eq!(has_added_changes(&repo, "a", "b"), None);
         assert_eq!(diff_stats(&repo, "a", "b"), None);
         assert_eq!(ahead_behind(&repo, "a", "b"), None);
         assert_eq!(merge_base(&repo, "a", "b"), None);
+    }
+
+    #[test]
+    fn test_clear_all_covers_retired_kinds() {
+        let test = TestRepo::with_initial_commit();
+        let repo = Repository::at(test.root_path()).unwrap();
+
+        // Entries an earlier release left under kinds nothing writes any more.
+        for kind in RETIRED_KINDS {
+            cache::write_json(&cache::cache_dir(&repo, kind).join("a-b.json"), &true);
+        }
+        assert_eq!(count_all(&repo), RETIRED_KINDS.len());
+
+        assert_eq!(clear_all(&repo).unwrap(), RETIRED_KINDS.len());
+        assert_eq!(count_all(&repo), 0);
     }
 
     #[test]

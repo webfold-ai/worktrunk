@@ -200,6 +200,20 @@ impl Repository {
         }
     }
 
+    /// Remove the config of a branch `wt` just deleted: its marker, and the
+    /// `branch.<name>` section, as `git branch -D` does. Left behind, the
+    /// section would give a later branch reusing the name the old upstream.
+    /// Best effort, as [`Self::clear_branch_marker`] is.
+    pub(in crate::git) fn remove_branch_config(&self, branch: &str) {
+        self.clear_branch_marker(branch);
+        // Also fails when the branch has no section, as one never pushed
+        // usually doesn't.
+        let section = format!("branch.{branch}");
+        if let Err(e) = self.run_command(&["config", "--remove-section", &section]) {
+            tracing::debug!(error = %e, "No config section removed for branch {branch}: {e}");
+        }
+    }
+
     /// Read user-defined branch-keyed marker.
     pub fn user_marker(&self, branch: Option<&str>) -> Option<String> {
         branch.and_then(|branch| self.branch_marker(branch))
@@ -767,6 +781,22 @@ impl Repository {
         GitError::StaleDefaultBranch { branch }.into()
     }
 
+    /// The cache-aware error for a `target` that failed to resolve, when that
+    /// target is the cached default branch and its ref is missing.
+    ///
+    /// Integration checks (`wt remove`'s branch deletion, `wt step prune`)
+    /// take the default branch as given rather than through
+    /// `require_target_*`, so without this translation a renamed default
+    /// branch surfaces as git's bare `Needed a single revision`. Returns
+    /// `None` when `target` isn't the default branch or the ref does exist,
+    /// leaving the caller's own error in place.
+    pub fn missing_default_branch_error(&self, target: &str) -> Option<anyhow::Error> {
+        if self.default_branch().as_deref() != Some(target) || self.ref_exists(target).ok()? {
+            return None;
+        }
+        Some(self.uncached_default_branch_error(target.to_string()))
+    }
+
     /// True when `branch` is checked out as an unborn HEAD (no commits yet)
     /// in some worktree — e.g. a freshly `git init`'d repo before its first
     /// commit. Such a branch has no `refs/heads/<branch>` ref, so the
@@ -930,7 +960,12 @@ impl Repository {
     /// resulting path still resolves to `Ok(None)` via `ProjectConfig::load`,
     /// matching the no-config case.
     ///
-    /// Without the override: uses the current worktree when inside one (both
+    /// Without the override, the file the user-config `project-config`
+    /// template names comes first: when it exists, it is the project config
+    /// for every worktree, and `.config/wt.toml` is not read. The two files
+    /// are never merged.
+    ///
+    /// Otherwise, uses the current worktree when inside one (both
     /// normal and bare repos). For bare repos at the bare root (outside any
     /// worktree), falls back to the primary worktree. When the default branch
     /// is checked out in no worktree (so `primary_worktree()` is `None`),
@@ -997,6 +1032,11 @@ impl Repository {
         };
 
         let Some(relative) = override_path else {
+            if let Some(path) = self.user_config().project_config_path(self)?
+                && path.is_file()
+            {
+                return Ok(Some(path));
+            }
             return Ok(root.map(|root| root.join(".config").join("wt.toml")));
         };
         let Some(root) = root else {

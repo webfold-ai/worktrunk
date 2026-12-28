@@ -1,6 +1,7 @@
 use anyhow::Context;
 use std::ffi::{OsStr, OsString};
 use std::fs;
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use worktrunk::git::{HookType, Repository};
@@ -83,7 +84,7 @@ impl HookLog {
     /// Builds the nested path under `{log_dir}/{sanitized-branch}/...` for
     /// per-branch variants. The `Shared` variant ignores `branch` and writes
     /// directly under `{log_dir}` as `internal-{op}.log`.
-    /// Parent directories must be created by the caller (see `create_detach_log`).
+    /// Parent directories are created by [`LogTarget::open`].
     pub fn path(&self, log_dir: &Path, branch: &str) -> PathBuf {
         match self {
             HookLog::Hook {
@@ -104,27 +105,86 @@ impl HookLog {
     }
 }
 
-/// Create the log directory and file for a detached process.
-///
-/// Returns `(log_path, log_file)`. Shared by `spawn_detached` and
-/// `spawn_detached_exec`.
-fn create_detach_log(
-    repo: &Repository,
-    branch: &str,
-    hook_log: &HookLog,
-) -> anyhow::Result<(PathBuf, fs::File)> {
-    let log_dir = repo.wt_logs_dir();
-    let relative_path = hook_log.path(Path::new(""), branch);
-    let log_path = log_dir.join(&relative_path);
-    let log_file =
-        worktrunk::utils::open_log_file(&log_dir, &relative_path, false).with_context(|| {
-            format!(
-                "Failed to create log file {}",
-                format_path_for_display(&log_path)
-            )
-        })?;
+/// The log to open for one command, with the commit captured by its caller.
+pub(super) struct LogTarget<'a> {
+    pub kind: &'a HookLog,
+    pub branch: &'a str,
+    pub head: Option<&'a str>,
+}
 
-    Ok((log_path, log_file))
+impl LogTarget<'_> {
+    pub(super) fn path(&self, log_dir: &Path) -> PathBuf {
+        self.kind.path(log_dir, self.branch)
+    }
+
+    pub(super) fn open(&self, log_dir: &Path) -> io::Result<(PathBuf, fs::File)> {
+        let relative_path = self.path(Path::new(""));
+        let log_path = log_dir.join(&relative_path);
+        let log_file = worktrunk::utils::open_log_file(log_dir, &relative_path, false)?;
+
+        if !matches!(self.kind, HookLog::Shared(_)) {
+            record_log_head(&log_path, self.head);
+        }
+        Ok((log_path, log_file))
+    }
+}
+
+fn log_head_sidecar(log_path: &Path) -> PathBuf {
+    log_path.with_extension("log.head")
+}
+
+/// Refresh the sidecar when its log is truncated. A log with no captured OID
+/// clears the previous run's sidecar. Bookkeeping failures never skip a hook.
+fn record_log_head(log_path: &Path, head: Option<&str>) {
+    let path = log_head_sidecar(log_path);
+    if let Err(err) = update_log_head(&path, head) {
+        tracing::debug!("failed to record hook log head {}: {err}", path.display());
+    }
+}
+
+fn update_log_head(path: &Path, head: Option<&str>) -> io::Result<()> {
+    if let Some(head) = head {
+        // Publish a complete OID at once. Replacing the directory entry also
+        // avoids opening a stale symlink or special file for writing.
+        let write = || -> io::Result<()> {
+            let mut file =
+                tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))?;
+            writeln!(file, "{head}")?;
+            file.persist(path)?;
+            Ok(())
+        };
+        if let Err(error) = write() {
+            // The log now belongs to this run. Clear older metadata if the
+            // replacement failed but the directory still allows removal.
+            if let Err(clear_error) = clear_log_head(path) {
+                tracing::debug!(
+                    "failed to clear hook log head {}: {clear_error}",
+                    path.display()
+                );
+            }
+            return Err(error);
+        }
+        Ok(())
+    } else {
+        clear_log_head(path)
+    }
+}
+
+fn clear_log_head(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
+pub(super) fn read_log_head(log_path: &Path) -> Option<String> {
+    let path = log_head_sidecar(log_path);
+    if !fs::symlink_metadata(&path).ok()?.is_file() {
+        return None;
+    }
+    let text = fs::read_to_string(path).ok()?;
+    let head = text.trim();
+    (!head.is_empty()).then(|| head.to_owned())
 }
 
 /// Spawn a detached background process with output redirected to a log file.
@@ -138,11 +198,12 @@ fn create_detach_log(
 /// compete with user-visible work; user hooks run at normal priority.
 ///
 /// Logs are centralized in the main worktree's `.git/wt/logs/` directory.
-pub fn spawn_detached(
+pub(crate) fn spawn_detached(
     repo: &Repository,
     worktree_path: &Path,
     args: &[OsString],
     branch: &str,
+    head: Option<&str>,
     hook_log: &HookLog,
 ) -> anyhow::Result<PathBuf> {
     let shell = worktrunk::shell_exec::ShellConfig::get()?;
@@ -157,8 +218,11 @@ pub fn spawn_detached(
         worktree_path,
         &shell.executable,
         &args,
-        branch,
-        hook_log,
+        LogTarget {
+            kind: hook_log,
+            branch,
+            head,
+        },
         &[],
     )
 }
@@ -177,16 +241,21 @@ pub fn spawn_detached(
 /// [`worktrunk::priority::FOREGROUND_ENV_VAR`] =
 /// [`worktrunk::priority::BACKGROUND_HOOK_VALUE`] so nested `wt` invocations
 /// can tell they're running inside a background hook.
-pub fn spawn_detached_exec(
+pub(super) fn spawn_detached_exec(
     repo: &Repository,
     worktree_path: &Path,
     program: &Path,
     args: &[impl AsRef<OsStr>],
-    branch: &str,
-    hook_log: &HookLog,
+    log: LogTarget<'_>,
     stdin_bytes: &[u8],
 ) -> anyhow::Result<std::path::PathBuf> {
-    let (log_path, log_file) = create_detach_log(repo, branch, hook_log)?;
+    let log_dir = repo.wt_logs_dir();
+    let (log_path, log_file) = log.open(&log_dir).with_context(|| {
+        format!(
+            "Failed to create log file {}",
+            format_path_for_display(&log.path(&log_dir))
+        )
+    })?;
 
     tracing::debug!(
         program = %program.display(),
@@ -197,14 +266,18 @@ pub fn spawn_detached_exec(
     );
 
     // See [`worktrunk::priority`] for the priority-lowering rationale.
-    let low_priority = matches!(hook_log, HookLog::Internal(_) | HookLog::Shared(_));
+    let low_priority = matches!(log.kind, HookLog::Internal(_) | HookLog::Shared(_));
     // Detached children run in a `wt`-chosen directory and outlive this
     // process, so they never keep an inherited `GIT_DIR`.
     let mut cmd = worktrunk::priority::command(program, low_priority)
         .args(args)
         .current_dir(worktree_path)
-        .scrub_git_discovery_env();
-    if matches!(hook_log, HookLog::Hook { .. }) {
+        .scrub_git_discovery_env()
+        // At level 2 a `wt` child (the pipeline runner, or a `wt` a hook
+        // runs) would reopen the repo-wide `.git/wt/logs/` trace files and
+        // truncate the trace this process is still writing.
+        .env_remove(crate::logging::VERBOSE_ENV);
+    if matches!(log.kind, HookLog::Hook { .. }) {
         cmd = cmd.env(
             worktrunk::priority::FOREGROUND_ENV_VAR,
             worktrunk::priority::BACKGROUND_HOOK_VALUE,
@@ -246,39 +319,6 @@ fn detach(cmd: &mut std::process::Command) {
     cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
 }
 
-/// Repo-wide internal cleanup op, run fire-and-forget after `wt remove`'s
-/// primary user-visible output.
-///
-/// This is worktrunk's opportunistic janitor: it reclaims resources orphaned
-/// by interrupted or out-of-band operations. It runs on the `wt remove`
-/// cadence (not a timer, not a user command, not a read-only command), and
-/// after primary output so it can never delay a user-visible message. Every
-/// step is best-effort and additive — failures log at debug level and the
-/// `wt remove` operation proceeds regardless.
-///
-/// It DOES delay process exit — the shell wrapper waits on it. Enumeration is
-/// two spawns, one `pgrep` plus one `lsof` over the whole daemon PID set, flat
-/// in the machine-wide daemon count. Any live daemon then costs a
-/// `git worktree list`, and a classified orphan a `SIGTERM`→`SIGKILL` wait
-/// bounded by `REAP_KILL_DEADLINE` — both flat in the daemon count too (see
-/// the `internal-sweep` / `enumerate-fsmonitor-daemons` trace spans and
-/// benches/AGENTS.md § Recording `wt remove` / `wt step prune` staging).
-///
-/// Steps:
-///
-/// 1. [`sweep_trash`] — restart deletion of `.git/wt/trash/` entries left
-///    by an interrupted background removal.
-/// 2. [`worktrunk::git::fsmonitor::reap_orphan_fsmonitor_daemons`] — terminate
-///    `git fsmonitor--daemon` processes whose worktree no longer exists.
-///    Defense-in-depth for daemons orphaned by paths that bypass `wt remove`
-///    (plain `git worktree remove`, manual `rm -rf`, a crashed `wt`); the
-///    `wt remove` source itself stops the daemon synchronously.
-pub fn run_internal_sweep(repo: &Repository) {
-    let _span = worktrunk::trace::Span::new("internal-sweep");
-    sweep_trash(repo);
-    worktrunk::git::fsmonitor::reap_orphan_fsmonitor_daemons(repo);
-}
-
 /// Fire-and-forget restart of trash deletion.
 ///
 /// Worktree removal renames the worktree into
@@ -311,6 +351,7 @@ pub fn sweep_trash(repo: &Repository) {
                 &repo.wt_dir(),
                 &build_drain_trash_command(executable, repo),
                 "",
+                None,
                 &HookLog::Shared(InternalOp::TrashSweep),
             )
         });
@@ -486,5 +527,29 @@ mod tests {
                 .to_slash_lossy(),
             @"/repo/.git/wt/logs/internal-trash-sweep.log"
         );
+    }
+
+    #[test]
+    fn log_head_is_replaced_and_cleared_with_the_log() {
+        let dir = worktrunk::testing::test_tempdir();
+        let kind = HookLog::Internal(InternalOp::Remove);
+        let log = |head| {
+            LogTarget {
+                kind: &kind,
+                branch: "main",
+                head,
+            }
+            .open(dir.path())
+            .unwrap()
+            .0
+        };
+
+        let path = log(Some("first"));
+        assert_eq!(read_log_head(&path).as_deref(), Some("first"));
+        assert_eq!(
+            read_log_head(&log(Some("second"))).as_deref(),
+            Some("second")
+        );
+        assert_eq!(read_log_head(&log(None)), None);
     }
 }

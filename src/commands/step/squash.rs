@@ -12,7 +12,6 @@ use worktrunk::styling::{
 use super::super::command_approval::{
     approve_commit_template_append, approve_or_skip, resolve_template_for_preview,
 };
-use super::super::command_executor::FailureStrategy;
 use super::super::commit::{
     CommitGenerator, CommitOutcome, HookGate, PreApprovedGuidance, StageMode,
 };
@@ -26,9 +25,17 @@ use super::shared::print_dry_run;
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(tag = "outcome", rename_all = "snake_case")]
 pub enum SquashResult {
-    /// Squash or commit occurred. Carries the resulting commit's SHA, message,
-    /// and resolved stage mode so callers can render structured output.
+    /// Squash occurred. Carries the resulting commit's SHA, message, and
+    /// resolved stage mode so callers can render structured output.
     Squashed {
+        #[serde(rename = "commit")]
+        sha: String,
+        message: String,
+        stage_mode: StageMode,
+    },
+    /// Staged changes were committed on a branch with no commits to squash them
+    /// with. Same fields as `Squashed`.
+    Committed {
         #[serde(rename = "commit")]
         sha: String,
         message: String,
@@ -170,14 +177,7 @@ pub fn handle_squash_in(
     // Stage on both sides of the pre-commit hooks (user first, then project);
     // `auto_stage` says why.
     auto_stage(&wt, stage_mode)?;
-    if hooks.run()
-        && execute_hook(
-            &ctx,
-            HookType::PreCommit,
-            &template_vars.as_extra_vars(),
-            FailureStrategy::FailFast,
-        )?
-    {
+    if hooks.run() && execute_hook(&ctx, HookType::PreCommit, &template_vars.as_extra_vars())? {
         auto_stage(&wt, stage_mode)?;
     }
 
@@ -222,17 +222,24 @@ pub fn handle_squash_in(
         } = generator
             .commit_staged_changes(&wt, true, true, stage_mode)
             .map_err(|failure| {
-                failure.map_result(|outcome| SquashResult::Squashed {
+                failure.map_result(|outcome| SquashResult::Committed {
                     sha: outcome.sha,
                     message: outcome.message,
                     stage_mode: outcome.stage_mode,
                 })
             })?;
-        return Ok(SquashResult::Squashed {
+        let result = SquashResult::Committed {
             sha,
             message,
             stage_mode,
-        });
+        };
+        if hooks.run() {
+            let extra_vars = template_vars.as_extra_vars();
+            if let Err(error) = announcer.register(&ctx, HookType::PostCommit, &extra_vars, None) {
+                return Err(crate::output::CommandFailure::with_result(error, result));
+            }
+        }
+        return Ok(result);
     }
 
     // Either multiple commits OR single commit with staged changes - squash them

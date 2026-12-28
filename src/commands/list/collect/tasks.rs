@@ -9,7 +9,8 @@ use std::time::Duration;
 use std::sync::Arc;
 
 use worktrunk::git::{
-    ErrorExt, IntegrationTargets, LineDiff, RefSnapshot, Repository, select_comparison_base,
+    ErrorExt, IntegrationTargets, LineDiff, LocalBranch, RefSnapshot, Repository,
+    select_comparison_base,
 };
 
 use super::super::ci_status::{CiBranchName, PrStatus};
@@ -170,20 +171,23 @@ impl TaskContext {
         self.snapshot.as_deref()
     }
 
+    /// The item's local branch as of the snapshot, or from the branch inventory
+    /// when no snapshot was captured.
+    fn local_branch(&self) -> anyhow::Result<Option<&LocalBranch>> {
+        let Some(name) = self.branch_ref.short_name() else {
+            return Ok(None);
+        };
+        match self.snapshot() {
+            Some(snapshot) => Ok(snapshot.local_branch(name)),
+            None => self.repo.local_branch(name),
+        }
+    }
+
     /// Resolve a ref name to its commit SHA via the snapshot, falling back
     /// to an uncached `git rev-parse` when the snapshot doesn't carry the
     /// ref (e.g., HEAD, raw SHAs, tags) or when no snapshot was captured.
     fn resolve_sha(&self, name: &str) -> anyhow::Result<String> {
-        if let Some(snap) = self.snapshot()
-            && let Some(sha) = snap.resolve(name)
-        {
-            return Ok(sha.to_string());
-        }
-        Ok(self
-            .repo
-            .run_command(&["rev-parse", "--verify", "--end-of-options", name])?
-            .trim()
-            .to_string())
+        self.repo.resolve_through(self.snapshot(), name)
     }
 
     /// Commit SHA used to compare the branch's content. Prefers the SHA
@@ -258,17 +262,7 @@ fn compute_ahead_behind(ctx: &TaskContext) -> anyhow::Result<TaskResult> {
         });
     }
 
-    // Snapshot's ahead/behind batch is keyed by ref names — try the
-    // batched answer first, fall back to a per-pair query keyed by SHA.
-    let head_ref = ctx
-        .branch_ref
-        .full_ref()
-        .unwrap_or(&ctx.branch_ref.commit_sha);
-    let counts = ctx
-        .snapshot()
-        .and_then(|s| s.ahead_behind(base, head_ref))
-        .map(Ok)
-        .unwrap_or_else(|| repo.ahead_behind_by_sha(&base_sha, &head_sha))?;
+    let counts = repo.ahead_behind_by_sha(&base_sha, &head_sha)?;
 
     Ok(TaskResult::AheadBehind {
         item_idx: ctx.item_idx,
@@ -448,10 +442,14 @@ fn compute_is_ancestor(ctx: &TaskContext) -> anyhow::Result<TaskResult> {
     })
 }
 
-/// Branch diff stats vs the mainline tip (informational stats).
+/// Branch diff stats: what merging the branch into the mainline tip would add.
 ///
 /// Measures against [`TaskContext::comparison_base`] — the upstream-aware
 /// default-branch tip — so a stale local default doesn't inflate the diff.
+/// The merged-tree measure is what the `⊂` integration probe's clean-merge
+/// check reduces to a boolean, so a squash-merged branch that still merges
+/// cleanly reads as adding nothing rather than as its full three-dot diff;
+/// see [`Repository::merge_add_diff_stats_by_sha`] for where the two differ.
 fn compute_branch_diff(ctx: &TaskContext) -> anyhow::Result<TaskResult> {
     // When no comparison base resolves, return empty diff (cells show empty)
     let Some(base) = ctx.comparison_base() else {
@@ -465,7 +463,7 @@ fn compute_branch_diff(ctx: &TaskContext) -> anyhow::Result<TaskResult> {
     // rebase-in-progress rationale.
     let base_sha = ctx.resolve_sha(base)?;
     let head_sha = ctx.branch_check_sha()?;
-    let diff = repo.branch_diff_stats_by_sha(&base_sha, &head_sha)?;
+    let diff = repo.merge_add_diff_stats_by_sha(&base_sha, &head_sha)?;
 
     Ok(TaskResult::BranchDiff {
         item_idx: ctx.item_idx,
@@ -693,39 +691,16 @@ fn compute_user_marker(ctx: &TaskContext) -> anyhow::Result<TaskResult> {
 fn compute_upstream(ctx: &TaskContext) -> anyhow::Result<TaskResult> {
     let repo = &ctx.repo;
 
-    // No branch means no upstream
-    let Some(branch) = ctx.branch_ref.short_name() else {
+    // Get upstream branch (None is valid - no branch, or no upstream configured)
+    let local = ctx.local_branch()?;
+    let Some(upstream_branch) = local.and_then(|b| b.upstream_short.clone()) else {
         return Ok(TaskResult::Upstream {
             item_idx: ctx.item_idx,
             upstream: UpstreamStatus::default(),
         });
     };
 
-    // Get upstream branch (None is valid - just means no upstream configured)
-    let upstream_branch = repo.branch(branch).upstream()?;
-    let Some(upstream_branch) = upstream_branch else {
-        return Ok(TaskResult::Upstream {
-            item_idx: ctx.item_idx,
-            upstream: UpstreamStatus::default(),
-        });
-    };
-
-    let remote = repo.branch(branch).upstream_remote()?;
-    // Resolve upstream ref to a SHA via the snapshot, then compute
-    // ahead/behind by SHA. Branch SHA is taken from `branch_ref.commit_sha`
-    // — for the upstream comparison we want the branch's actual tip,
-    // which `branch_ref.commit_sha` carries (snapshot tracks the same
-    // value for branch items via the for-each-ref scan).
-    //
-    // `ahead_behind_by_sha` is persistently cached (`ahead-behind/`
-    // SHA-keyed), so warm runs are pure reads. Cold runs are also
-    // primed up front: `Repository::prime_upstream_ahead_behind_cache`
-    // runs in the same post-skeleton `rayon::scope` as the snapshot
-    // capture and pre-fills the cache via one `for-each-ref
-    // %(ahead-behind:UPSTREAM_SHA)` walk per unique upstream — same
-    // shared-graph-traversal win that `capture_ahead_behind` uses for
-    // the `^↕` column. This per-row call then falls through to a
-    // cache read.
+    let remote = local.and_then(|b| b.upstream_remote.clone());
     let upstream_sha = ctx.resolve_sha(&upstream_branch)?;
     let (ahead, behind) = repo.ahead_behind_by_sha(&upstream_sha, &ctx.branch_ref.commit_sha)?;
 
@@ -751,7 +726,8 @@ fn compute_upstream(ctx: &TaskContext) -> anyhow::Result<TaskResult> {
 /// fallback for remote-only branches shown via `wt list --remotes`.
 fn compute_ci_status(ctx: &TaskContext) -> anyhow::Result<TaskResult> {
     let repo = &ctx.repo;
-    let pr_status = CiBranchName::from_branch_ref(&ctx.branch_ref)
+    let local = ctx.local_branch().ok().flatten();
+    let pr_status = CiBranchName::from_branch_ref(&ctx.branch_ref, local)
         .and_then(|ci_branch| PrStatus::detect(repo, &ci_branch, &ctx.branch_ref.commit_sha));
 
     Ok(TaskResult::CiStatus {

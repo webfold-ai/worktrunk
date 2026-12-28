@@ -1,14 +1,15 @@
 //! Azure DevOps PR backend using the `az` CLI. Requires the `azure-devops`
 //! extension (`az extension add --name azure-devops`).
 
-use anyhow::{Context, bail};
+use anyhow::Context;
 use serde::Deserialize;
 
 use super::{CliApiRequest, PlatformData, RemoteRefInfo, cli_api_error};
 use crate::git::canonical_url_path_segment;
 use crate::git::ci_platform::host_is_within;
-use crate::git::url::{GitRemoteUrl, authority_host};
-use crate::git::{ForgeKind, Repository};
+use crate::git::url::GitRemoteUrl;
+
+use crate::git::{ErrorCategory, ForgeKind, Repository};
 use crate::shell_exec::Cmd;
 
 /// Whether `az` is logged in.
@@ -138,21 +139,27 @@ struct AzForkRepository {
 /// The host is a web host, the same shape [`parse_web_url`] returns: an
 /// `ssh.dev.azure.com` remote reports `dev.azure.com`, since the URL builders
 /// that consume it put the host into an HTTPS URL.
+///
+/// The primary remote is read through its effective URL, so a remote written
+/// as a `url.insteadOf` alias (reaching Azure through `[forge].platform`)
+/// still yields its organization. `forge_remote_parsed_url` reads raw URLs
+/// only, which would lose it.
 fn detect_azure_target(repo: &Repository) -> Option<(String, String)> {
-    let target = |parsed: &GitRemoteUrl| {
-        let org = parsed.azure_organization()?;
-        Some((parsed.azure_web_host()?, org.to_string()))
-    };
     if let Ok(remote) = repo.primary_remote()
         && let Some(url) = repo.effective_remote_url(&remote)
-        && let Some(parsed) = GitRemoteUrl::parse(&url)
-        && let Some(found) = target(&parsed)
+        && let Some(found) = GitRemoteUrl::parse(&url).as_ref().and_then(azure_target)
     {
         return Some(found);
     }
     repo.all_remote_urls()
         .into_iter()
-        .find_map(|(_, url)| target(&GitRemoteUrl::parse(&url)?))
+        .find_map(|(_, url)| azure_target(&GitRemoteUrl::parse(&url)?))
+}
+
+/// The `(web host, organization)` of an Azure DevOps URL, or `None` for any
+/// other URL.
+fn azure_target(url: &GitRemoteUrl) -> Option<(String, String)> {
+    Some((url.azure_web_host()?, url.azure_organization()?.to_string()))
 }
 
 /// Build the `--org` URL for the `az` CLI from a host and organization.
@@ -175,25 +182,13 @@ pub fn az_org_url(host: &str, organization: &str) -> String {
 /// previous version's `unwrap_or(project_name)` produced wrong but plausible
 /// identifiers that propagated into the constructed PR URL.
 ///
-/// Two shapes are recognised:
+/// The web URL is read by the same parser as a remote URL, so it accepts
+/// the shapes [`GitRemoteUrl::azure_web_host`] does, for example:
 /// - `https://dev.azure.com/{org}/{project}/_git/{repo}` → `("dev.azure.com", org)`
-/// - `https://{org}.visualstudio.com/{project}/_git/{repo}` → `("{org}.visualstudio.com", org)`
+/// - `https://{org}.visualstudio.com/[DefaultCollection/]{project}/_git/{repo}` →
+///   `("{org}.visualstudio.com", org)`
 fn parse_web_url(web_url: Option<&str>) -> Option<(String, String)> {
-    let url = web_url?;
-    let rest = url
-        .strip_prefix("https://")
-        .or_else(|| url.strip_prefix("http://"))?;
-    let (authority, path) = rest.split_once('/')?;
-    let host = authority_host(authority)?;
-    if host_is_within(host, "dev.azure.com") {
-        let org = path.split('/').next().filter(|s| !s.is_empty())?;
-        Some((host.to_string(), org.to_string()))
-    } else if host_is_within(host, "visualstudio.com") {
-        let org = host.split('.').next().filter(|s| !s.is_empty())?;
-        Some((host.to_string(), org.to_string()))
-    } else {
-        None
-    }
+    azure_target(&GitRemoteUrl::parse(web_url?)?)
 }
 
 /// One entry of `az extension list --output json`.
@@ -263,7 +258,9 @@ pub(super) fn fetch_pr_info(pr_number: u32, repo: &Repository) -> anyhow::Result
         // answers it in JSON. Asking it here, on the failure path only, keeps
         // the install command out of the happy path's cost.
         if !azure_devops_extension_installed(repo_root) {
-            bail!("azure-devops extension not installed; run az extension add --name azure-devops");
+            return Err(ErrorCategory::ExternalFailed.error(
+                "azure-devops extension not installed; run az extension add --name azure-devops",
+            ).into());
         }
         // Everything else `az` reports is prose on stderr — no exit code, no
         // JSON error channel. Rather than guess at the cause from English
@@ -279,11 +276,11 @@ pub(super) fn fetch_pr_info(pr_number: u32, repo: &Repository) -> anyhow::Result
     }
 
     let response: AzPrResponse = serde_json::from_slice(&output.stdout).with_context(|| {
-        format!(
+        ErrorCategory::ExternalFailed.error(format!(
             "Failed to parse Azure DevOps API response for PR #{}. \
-             This may indicate an az CLI version issue.",
+                 This may indicate an az CLI version issue.",
             pr_number
-        )
+        ))
     })?;
 
     // Strip refs/heads/ prefix from branch names
@@ -297,10 +294,12 @@ pub(super) fn fetch_pr_info(pr_number: u32, repo: &Repository) -> anyhow::Result
     // backends — so an empty or `refs/heads/`-only sourceRefName produces a
     // clear diagnostic rather than confusing downstream git/path errors.
     if source_branch.is_empty() {
-        bail!(
-            "Azure DevOps PR #{} has empty branch name; the PR may be in an invalid state",
-            pr_number
-        );
+        return Err(ErrorCategory::InvalidInput
+            .error(format!(
+                "Azure DevOps PR #{} has empty branch name; the PR may be in an invalid state",
+                pr_number
+            ))
+            .into());
     }
 
     let is_cross_repo = response.fork_source.is_some();
@@ -321,12 +320,12 @@ pub(super) fn fetch_pr_info(pr_number: u32, repo: &Repository) -> anyhow::Result
     // in a hard-to-debug way.
     let (host, organization) = parse_web_url(response.repository.web_url.as_deref())
         .or_else(|| target.clone())
-        .with_context(|| {
-            format!(
+        .ok_or_else(|| {
+            ErrorCategory::ExternalFailed.error(format!(
                 "Could not determine Azure DevOps org/host for PR #{}: \
                  response had no web_url and no local Azure remote is configured.",
                 pr_number
-            )
+            ))
         })?;
 
     let pr_url = pr_web_url(&host, &organization, &project, &repo_name, pr_number);
@@ -374,6 +373,12 @@ mod tests {
         assert_eq!(
             parse_web_url(Some(
                 "https://user:token@myorg.visualstudio.com/myproject/_git/myrepo"
+            )),
+            Some(("myorg.visualstudio.com".to_string(), "myorg".to_string()))
+        );
+        assert_eq!(
+            parse_web_url(Some(
+                "https://myorg.visualstudio.com/DefaultCollection/myproject/_git/myrepo"
             )),
             Some(("myorg.visualstudio.com".to_string(), "myorg".to_string()))
         );

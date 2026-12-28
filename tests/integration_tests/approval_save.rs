@@ -1,7 +1,7 @@
 use insta::assert_snapshot;
 use std::fs;
-use worktrunk::config::Approvals;
 use worktrunk::config::UserConfig;
+use worktrunk::config::{Approvals, ApprovalsLocation};
 
 ///
 /// This test uses `approve_commands()` to ensure it never writes to the user's config
@@ -18,7 +18,7 @@ fn test_approval_saves_to_disk() {
         .approve_commands(
             "github.com/test/repo".to_string(),
             vec!["test command".to_string()],
-            &approvals_path,
+            &ApprovalsLocation::with_sibling_config(&approvals_path),
         )
         .unwrap();
 
@@ -54,14 +54,14 @@ fn test_duplicate_approvals_not_saved_twice() {
         .approve_commands(
             "github.com/test/repo".to_string(),
             vec!["test".to_string()],
-            &approvals_path,
+            &ApprovalsLocation::with_sibling_config(&approvals_path),
         )
         .ok();
     approvals
         .approve_commands(
             "github.com/test/repo".to_string(),
             vec!["test".to_string()],
-            &approvals_path,
+            &ApprovalsLocation::with_sibling_config(&approvals_path),
         )
         .ok();
 
@@ -87,21 +87,21 @@ fn test_multiple_project_approvals() {
         .approve_commands(
             "github.com/user1/repo1".to_string(),
             vec!["npm install".to_string()],
-            &approvals_path,
+            &ApprovalsLocation::with_sibling_config(&approvals_path),
         )
         .unwrap();
     approvals
         .approve_commands(
             "github.com/user2/repo2".to_string(),
             vec!["cargo build".to_string()],
-            &approvals_path,
+            &ApprovalsLocation::with_sibling_config(&approvals_path),
         )
         .unwrap();
     approvals
         .approve_commands(
             "github.com/user1/repo1".to_string(),
             vec!["npm test".to_string()],
-            &approvals_path,
+            &ApprovalsLocation::with_sibling_config(&approvals_path),
         )
         .unwrap();
 
@@ -158,7 +158,7 @@ fn test_isolated_config_safety() {
         .approve_commands(
             "github.com/safety-test/repo".to_string(),
             vec!["THIS SHOULD NOT APPEAR IN USER APPROVALS".to_string()],
-            &approvals_path,
+            &ApprovalsLocation::with_sibling_config(&approvals_path),
         )
         .unwrap();
 
@@ -194,7 +194,7 @@ fn test_approval_saves_to_new_approvals_file() {
         .approve_commands(
             "github.com/test/nested".to_string(),
             vec!["test command".to_string()],
-            &approvals_path,
+            &ApprovalsLocation::with_sibling_config(&approvals_path),
         )
         .unwrap();
 
@@ -233,7 +233,11 @@ fn test_saving_command_beside_deprecated_commit_generation_keeps_its_template() 
         .unwrap();
 
     let saved = fs::read_to_string(&config_path).unwrap();
-    let loaded: UserConfig = toml::from_str(&worktrunk::config::migrate_content(&saved)).unwrap();
+    let loaded: UserConfig = toml::from_str(&worktrunk::config::migrate_content(
+        &saved,
+        worktrunk::config::ConfigFileKind::User,
+    ))
+    .unwrap();
     let generation = loaded.commit.generation.unwrap();
     assert_eq!(generation.command.as_deref(), Some("llm"));
     assert_eq!(
@@ -354,7 +358,7 @@ fn test_concurrent_approve_preserves_all_approvals() {
         .approve_commands(
             "github.com/user/repo".to_string(),
             vec!["npm install".to_string()],
-            &approvals_path,
+            &ApprovalsLocation::with_sibling_config(&approvals_path),
         )
         .unwrap();
 
@@ -371,7 +375,7 @@ fn test_concurrent_approve_preserves_all_approvals() {
         .approve_commands(
             "github.com/user/repo".to_string(),
             vec!["npm test".to_string()],
-            &approvals_path,
+            &ApprovalsLocation::with_sibling_config(&approvals_path),
         )
         .unwrap();
 
@@ -406,14 +410,14 @@ fn test_concurrent_revoke_preserves_all_changes() {
         .approve_commands(
             "github.com/user/repo".to_string(),
             vec!["npm install".to_string()],
-            &approvals_path,
+            &ApprovalsLocation::with_sibling_config(&approvals_path),
         )
         .unwrap();
     setup_approvals
         .approve_commands(
             "github.com/user/repo".to_string(),
             vec!["npm test".to_string()],
-            &approvals_path,
+            &ApprovalsLocation::with_sibling_config(&approvals_path),
         )
         .unwrap();
 
@@ -425,7 +429,10 @@ fn test_concurrent_revoke_preserves_all_changes() {
     // Process A: revokes the project
     let mut approvals_a = Approvals::default();
     approvals_a
-        .revoke_project(&"github.com/user/repo".into(), &approvals_path)
+        .revoke_project(
+            &"github.com/user/repo".into(),
+            &ApprovalsLocation::with_sibling_config(&approvals_path),
+        )
         .unwrap();
 
     // Read the final state from disk
@@ -458,7 +465,7 @@ fn test_concurrent_approve_different_projects() {
         .approve_commands(
             "github.com/user/project1".to_string(),
             vec!["npm install".to_string()],
-            &approvals_path,
+            &ApprovalsLocation::with_sibling_config(&approvals_path),
         )
         .unwrap();
 
@@ -468,7 +475,7 @@ fn test_concurrent_approve_different_projects() {
         .approve_commands(
             "github.com/user/project2".to_string(),
             vec!["cargo build".to_string()],
-            &approvals_path,
+            &ApprovalsLocation::with_sibling_config(&approvals_path),
         )
         .unwrap();
 
@@ -526,7 +533,7 @@ fn test_truly_concurrent_approve_with_threads() {
                     .approve_commands(
                         "github.com/user/repo".to_string(),
                         vec![format!("command_{i}")],
-                        &approvals_path,
+                        &ApprovalsLocation::with_sibling_config(&approvals_path),
                     )
                     .unwrap();
             })
@@ -551,77 +558,35 @@ fn test_truly_concurrent_approve_with_threads() {
     }
 }
 
-///
-/// This tests the lower-level `approve_commands()` method fails when permissions
-/// are denied. On an execution path the higher-level `approve_command_batch()`
+/// This tests the lower-level `approve_commands()` method fails when the file
+/// cannot be written. On an execution path the higher-level `approve_command_batch()`
 /// catches this error and displays a warning, allowing commands to execute even
 /// when the approval can't be saved; `wt config approvals add` instead
 /// propagates it, since the record is all that command produces.
-///
-/// TODO: Find a way to test permission errors without skipping when running as root.
-/// Currently skips in containerized environments (Claude Code web, Docker) where
-/// root can write to read-only files. Consider using capabilities or other mechanisms
-/// to test permission handling in all environments.
 #[test]
-#[cfg(unix)]
-fn test_permission_error_prevents_save() {
-    use std::fs::Permissions;
-    use std::os::unix::fs::PermissionsExt;
-
+fn test_unwritable_location_prevents_save() {
     let temp_dir = worktrunk::testing::tempdir().unwrap();
-    let approvals_path = temp_dir.path().join("readonly").join("approvals.toml");
 
-    // Create the directory and initial approvals file
-    let approvals_dir = approvals_path.parent().unwrap();
-    fs::create_dir_all(approvals_dir).unwrap();
-    let initial_approvals = Approvals::default();
-    initial_approvals.save_to(&approvals_path).unwrap();
-
-    // Make the directory read-only (prevents writing new files)
-    #[cfg(unix)]
-    {
-        let readonly_perms = Permissions::from_mode(0o444);
-        fs::set_permissions(approvals_dir, readonly_perms).unwrap();
-    }
-
-    // Test if permissions actually restrict us (skip if running as root)
-    // Root can write to read-only directories, so the test would be meaningless
-    let test_file = approvals_dir.join("test_write");
-    if fs::write(&test_file, "test").is_ok() {
-        // Running as root or permissions don't work
-        // Restore write permissions and skip test
-        #[cfg(unix)]
-        {
-            let writable_perms = Permissions::from_mode(0o755);
-            fs::set_permissions(approvals_dir, writable_perms).unwrap();
-        }
-        eprintln!("Skipping permission test - running with elevated privileges");
-        return;
-    }
+    // A regular file where the approvals directory would go: the save fails on
+    // every platform and under root, with no permission bits involved.
+    let blocker = temp_dir.path().join("blocker");
+    fs::write(&blocker, "").unwrap();
+    let approvals_path = blocker.join("approvals.toml");
 
     // Try to save a new approval - this should fail
     let mut approvals = Approvals::default();
     let result = approvals.approve_commands(
         "github.com/test/readonly".to_string(),
         vec!["test command".to_string()],
-        &approvals_path,
+        &ApprovalsLocation::with_sibling_config(&approvals_path),
     );
 
-    // Restore write permissions so temp_dir can be cleaned up
-    #[cfg(unix)]
-    {
-        let writable_perms = Permissions::from_mode(0o755);
-        fs::set_permissions(approvals_dir, writable_perms).unwrap();
-    }
-
-    // Verify the save failed
     assert!(
         result.is_err(),
-        "Expected save to fail due to permissions, but it succeeded"
+        "Expected save to fail for an unwritable location, but it succeeded"
     );
 
-    // This test verifies the save operation correctly fails with permission
-    // errors. What `approve_command_batch` does with that failure is covered by
+    // What `approve_command_batch` does with that failure is covered by
     // `test_add_approvals_yes_fails_when_approvals_cannot_be_saved`
     // (propagates, for `wt config approvals add`) and by the warning path it
     // takes for a command that merely runs project commands.

@@ -325,6 +325,40 @@ Requires `codex` CLI."#
     Uninstall,
 }
 
+// Ordering: action + inverse adjacent (install, uninstall).
+#[derive(Subcommand)]
+pub enum ConfigPluginsCopilotCommand {
+    /// Install the activity tracking hooks
+    #[command(
+        after_long_help = r#"Writes the Worktrunk hooks file to Copilot CLI's user hooks directory.
+
+## Examples
+
+```console
+$ wt config plugins copilot install
+$ wt config plugins copilot install --yes
+```
+
+## Hooks location
+
+The default location is `~/.copilot/hooks/worktrunk.json`.
+`$COPILOT_HOME` overrides the `~/.copilot` directory."#
+    )]
+    Install,
+
+    /// Remove the activity tracking hooks
+    #[command(
+        after_long_help = r#"Removes the Worktrunk hooks file from Copilot CLI's user hooks directory.
+
+## Examples
+
+```console
+$ wt config plugins copilot uninstall
+```"#
+    )]
+    Uninstall,
+}
+
 // Ordering: read first (list), then action + inverse adjacent (add, clear).
 #[derive(Subcommand)]
 pub enum ApprovalsCommand {
@@ -395,6 +429,22 @@ commands no longer in the project config (edited or removed since approval)."#
 // precedence.
 #[derive(Subcommand)]
 pub enum ConfigPluginsCommand {
+    /// Antigravity plugin
+    #[command(
+        after_long_help = r#"Installs a configuration skill — documentation Antigravity can read to help set up LLM commits, project hooks, and worktree paths — and activity-marker hooks that show 🤖/💬 in `wt list` across Antigravity App, CLI, and IDE.
+
+## Examples
+
+```console
+$ wt config plugins antigravity install
+$ wt config plugins antigravity uninstall
+```"#
+    )]
+    Antigravity {
+        #[command(subcommand)]
+        action: ConfigPluginsAntigravityCommand,
+    },
+
     /// Claude Code plugin
     #[command(after_long_help = r#"## Examples
 
@@ -431,6 +481,31 @@ $ wt config plugins codex uninstall
     Codex {
         #[command(subcommand)]
         action: ConfigPluginsCodexCommand,
+    },
+
+    /// GitHub Copilot CLI activity hooks
+    #[command(
+        after_long_help = r#"Activity tracking hooks — shows status markers in `wt list`:
+- 🤖 — agent is working
+- 💬 — agent is waiting for input
+
+Copilot CLI's `sessionEnd` hook clears the marker when the session exits.
+
+## Examples
+
+```console
+$ wt config plugins copilot install
+$ wt config plugins copilot uninstall
+```
+
+## Hooks location
+
+Written to `~/.copilot/hooks/worktrunk.json`. `$COPILOT_HOME` overrides
+the `~/.copilot` directory."#
+    )]
+    Copilot {
+        #[command(subcommand)]
+        action: ConfigPluginsCopilotCommand,
     },
 
     /// oh-my-pi activity hook
@@ -508,6 +583,38 @@ replaces the agent directory."#
         #[command(subcommand)]
         action: ConfigPluginsPiCommand,
     },
+}
+
+// Ordering: action + inverse adjacent (install, uninstall).
+#[derive(Subcommand)]
+pub enum ConfigPluginsAntigravityCommand {
+    /// Install the Worktrunk plugin
+    #[command(
+        after_long_help = r#"Installs the Worktrunk plugin into Antigravity (shared across Antigravity App, CLI, and IDE). Equivalent to:
+
+```console
+$ agy plugin install https://github.com/max-sixty/worktrunk
+```
+
+Requires `agy` CLI. Skips gracefully if already installed."#
+    )]
+    Install,
+
+    /// Remove the Worktrunk plugin
+    #[command(
+        after_long_help = r#"Uninstalls the Worktrunk plugin from Antigravity. Equivalent to:
+
+```console
+$ agy plugin uninstall worktrunk
+```
+
+Requires `agy` CLI. Succeeds if the plugin is already absent."#
+    )]
+    Uninstall,
+
+    /// Internal: the plugin's hook command, reading Antigravity's hook payload from stdin
+    #[command(hide = true)]
+    Hook,
 }
 
 // Ordering: action + inverse adjacent (install, uninstall), then related
@@ -853,8 +960,10 @@ $ wt config alias dry-run deploy -- --env=staging
 
 ## Supported tools
 
+- **antigravity** — Antigravity plugin (activity tracking + Worktrunk configuration skill)
 - **claude** — Claude Code plugin (activity tracking + statusline)
 - **codex** — Codex plugin (activity tracking + Worktrunk configuration skill)
+- **copilot** — GitHub Copilot CLI hooks (activity tracking)
 - **omp** — oh-my-pi hook (activity tracking)
 - **opencode** — OpenCode plugin (activity tracking)
 - **pi** — Pi extension (activity tracking)
@@ -862,8 +971,10 @@ $ wt config alias dry-run deploy -- --env=staging
 ## Examples
 
 ```console
+$ wt config plugins antigravity install
 $ wt config plugins claude install
 $ wt config plugins codex install
+$ wt config plugins copilot install
 $ wt config plugins omp install
 $ wt config plugins opencode install
 $ wt config plugins pi install
@@ -1134,7 +1245,7 @@ All logs are stored in `.git/wt/logs/` (in the main worktree's git directory). A
 
 ## Structured output
 
-`wt config state logs --format=json` emits three arrays — `command_log`, `hook_output`, `diagnostic`. Each entry carries a `file` (relative), `path` (absolute), `size`, and `modified_at` (unix seconds). Hook-output entries additionally expose `branch`, `source` (`user` / `project` / `internal`), `hook_type` (the `post-*` kind, or `null` for internal ops), and `name`. `branch` is the branch name, or `null` when no local branch writes to that log directory (e.g. the branch was deleted). `name` is the hook name as it appears in the log path, which differs from the configured name only when that contains characters unsafe in a filename. Filter with `jq` to pick out a specific entry.
+`wt config state logs --format=json` emits three arrays — `command_log`, `hook_output`, `diagnostic`. Each entry carries a `file` (relative), `path` (absolute), `size`, and `modified_at` (unix seconds). Hook-output entries additionally expose `branch`, `head`, `source` (`user` / `project` / `internal`), `hook_type` (the `post-*` kind, or `null` for internal ops), and `name`. `branch` is the branch name, or `null` when no local branch writes to that log directory (e.g. the branch was deleted). `head` is the full starting commit OID, including for detached HEAD and worktree removal. Logs with no recorded OID, including logs from older Worktrunk versions, have `head: null`. `name` is the hook name as it appears in the log path, which differs from the configured name only when that contains characters unsafe in a filename. Filter with `jq` to pick out a specific entry.
 
 ## Examples
 

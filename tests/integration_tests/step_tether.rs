@@ -31,7 +31,8 @@ fn group_alive(pgid: i32) -> bool {
 
 /// Poll `cond` with a generous cap and fast interval (per tests/AGENTS.md:
 /// long timeout for slow CI, fast polling so it returns immediately when the
-/// event has happened).
+/// event has happened). Unlike `wait_for`, a timeout returns `false` rather
+/// than panicking, so callers kill the supervised sleeps before asserting.
 #[cfg(unix)]
 fn wait_until(mut cond: impl FnMut() -> bool) -> bool {
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -74,11 +75,15 @@ fn spawn_tether(repo: &TestRepo, cwd: &Path, pidfile: &Path, tail: &str) -> (Chi
 
 /// Both ways a worktree disappears tear the whole group down: outright
 /// deletion (`rm -rf` / `git worktree remove`) and rename into trash
-/// (worktrunk's own removal). The supervisor's existence poll sees both.
+/// (worktrunk's own removal). A server that is still running can write to its
+/// old absolute path right after the rename, as Vite does with its `.vite`
+/// cache, and a script can add the worktree again there, so a directory that is
+/// back at the path is not the one the server runs in. The supervisor's poll
+/// sees all four.
 #[cfg(unix)]
 #[rstest]
 fn test_tether_kills_process_group_when_worktree_removed(mut repo: TestRepo) {
-    for mechanism in ["delete", "rename"] {
+    for mechanism in ["delete", "rename", "rename-recreate", "add-again"] {
         let worktree = repo.add_worktree(&format!("server-{mechanism}"));
         let pidfile = repo.home_path().join(format!("tether-{mechanism}.pgid"));
 
@@ -91,6 +96,15 @@ fn test_tether_kills_process_group_when_worktree_removed(mut repo: TestRepo) {
         match mechanism {
             "delete" => std::fs::remove_dir_all(&worktree).unwrap(),
             "rename" => std::fs::rename(&worktree, repo.home_path().join("trash")).unwrap(),
+            "rename-recreate" => {
+                std::fs::rename(&worktree, repo.home_path().join("trash")).unwrap();
+                std::fs::create_dir_all(worktree.join(".vite")).unwrap();
+            }
+            "add-again" => {
+                let path = worktree.to_str().unwrap();
+                repo.run_git(&["worktree", "remove", "--force", path]);
+                repo.run_git(&["worktree", "add", path, "server-add-again"]);
+            }
             _ => unreachable!(),
         }
 
@@ -274,14 +288,11 @@ fn test_tether_runs_batch_launcher(repo: TestRepo) {
         format!("@echo ran> \"{}\"\r\n", marker.display()),
     )
     .unwrap();
-    let mut path = vec![bin];
-    path.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
-
-    let status = repo
-        .wt_command()
+    let mut cmd = repo.wt_command();
+    crate::common::prepend_path(&mut cmd, &bin);
+    let status = cmd
         .args(["step", "tether", "--", "wt-tether-launcher"])
         .current_dir(repo.path())
-        .env("PATH", std::env::join_paths(path).unwrap())
         .status()
         .expect("run wt step tether");
 

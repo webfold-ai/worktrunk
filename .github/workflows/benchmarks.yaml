@@ -32,7 +32,7 @@ env:
 
 jobs:
   benchmarks:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     steps:
     - name: 📂 Checkout code
       uses: actions/checkout@v7
@@ -51,13 +51,14 @@ jobs:
     - name: Install shells and jq
       # Bounded like .github/actions/tend-setup's copy.
       run: |
+        sudo find /etc/apt/sources.list.d -type f ! -name ubuntu.sources -delete
         sudo timeout -k 30 300 apt-get update
         sudo timeout -k 30 300 apt-get install -y zsh fish jq
 
     - name: Install nushell
       uses: hustcer/setup-nu@v3
       with:
-        version: '0.117.0'
+        version: '0.118.0'
 
     - name: 💰 Imported fixture cache
       uses: actions/cache@v6
@@ -92,7 +93,7 @@ jobs:
   append-gist:
     needs: benchmarks
     if: github.repository_owner == 'max-sixty' && github.event_name == 'schedule'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     environment:
       name: tend
       # A secret scope, not a deploy target — see .github/AGENTS.md.
@@ -142,7 +143,7 @@ jobs:
       - benchmarks
       - append-gist
     if: always() && contains(needs.*.result, 'failure') && github.repository_owner == 'max-sixty' && github.event_name == 'schedule'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     environment:
       name: tend
       # A secret scope, not a deploy target — see .github/AGENTS.md.

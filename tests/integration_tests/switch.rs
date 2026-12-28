@@ -21,9 +21,6 @@ fn test_switch_create_propagates_ref_query_failure(repo: TestRepo) {
     let script = scratch.path().join("git");
     let reached = scratch.path().join("reached");
     let real_git = which::which("git").unwrap();
-    let mut path = vec![scratch.path().to_path_buf()];
-    path.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
-    let path = std::env::join_paths(path).unwrap();
 
     for (reference, explicit_base) in [
         ("main", true),
@@ -53,8 +50,8 @@ exec {real_git} "$@"
         .unwrap();
         fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
         let mut cmd = repo.wt_command();
-        cmd.env("PATH", &path)
-            .args(["switch", "--create", "new-branch", "--yes"]);
+        crate::common::prepend_path(&mut cmd, scratch.path());
+        cmd.args(["switch", "--create", "new-branch", "--yes"]);
         if explicit_base {
             cmd.args(["--base", "main"]);
         }
@@ -1429,6 +1426,56 @@ fn test_switch_error_path_occupied_by_missing_worktree(mut repo: TestRepo) {
     );
 }
 
+/// Removing the worktree the shell stands in leaves an empty directory at its
+/// path for about a second. Git builds a worktree in an empty directory, so the
+/// path is free, with or without a branch to create.
+#[rstest]
+#[case::new_branch(&["--create", "again"])]
+#[case::existing_branch(&["again"])]
+#[case::clobber(&["--clobber", "again"])]
+fn test_switch_into_empty_directory(repo: TestRepo, #[case] args: &[&str]) {
+    if !args.contains(&"--create") {
+        repo.run_git(&["branch", "again"]);
+    }
+    let path = repo.root_path().parent().unwrap().join("repo.again");
+    fs::create_dir(&path).unwrap();
+
+    let output = repo.wt_command().arg("switch").args(args).output().unwrap();
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(path.join(".git").is_file());
+    // Nothing was there to back up.
+    assert!(!stderr.contains(".bak"), "{stderr}");
+}
+
+/// The delayed cleanup of the empty directory leaves the new worktree alone.
+#[rstest]
+fn test_switch_recreates_worktree_just_removed(mut repo: TestRepo) {
+    let path = repo.add_worktree("again");
+    let removed = repo
+        .wt_command()
+        .args(["remove", "-D"])
+        .current_dir(&path)
+        .output()
+        .unwrap();
+    assert!(removed.status.success());
+
+    let created = repo
+        .wt_command()
+        .args(["switch", "--create", "again"])
+        .output()
+        .unwrap();
+    assert!(
+        created.status.success(),
+        "{}",
+        String::from_utf8_lossy(&created.stderr)
+    );
+    // The cleanup runs a second after the removal.
+    std::thread::sleep(std::time::Duration::from_secs(1) + SLEEP_FOR_ABSENCE_CHECK);
+    assert!(path.join(".git").is_file());
+}
+
 #[rstest]
 fn test_switch_error_path_occupied(repo: TestRepo) {
     // Calculate where the worktree would be created
@@ -1761,21 +1808,34 @@ fn test_switch_no_config_commands_skips_post_start_commands(repo: TestRepo) {
 
     repo.commit("Add config");
 
-    // Pre-approve the command (repo.home_path() is automatically set as HOME)
-    let user_config_dir = repo.home_path().join(".config/worktrunk");
-    fs::create_dir_all(&user_config_dir).unwrap();
-    fs::write(
-        user_config_dir.join("config.toml"),
-        format!(
-            r#"worktree-path = "../{{{{ repo }}}}.{{{{ branch }}}}"
+    // Pre-approve the command, so only --no-hooks stands between it and
+    // running.
+    repo.write_test_approvals(&format!(
+        r#"[projects."../origin"]
+approved-commands = ["{create_file_cmd}"]
+"#
+    ));
+    let repo_name = repo.root_path().file_name().unwrap().to_str().unwrap();
+    let worktree_for = |branch: &str| {
+        repo.root_path()
+            .parent()
+            .unwrap()
+            .join(format!("{repo_name}.{branch}"))
+    };
 
-[projects."main"]
-approved-commands = ["{}"]
-"#,
-            create_file_cmd
-        ),
-    )
-    .unwrap();
+    // Precondition: without --no-hooks the approved hook runs.
+    let output = repo
+        .wt_command()
+        .args(["switch", "--create", "with-hooks"])
+        .current_dir(repo.root_path())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    wait_for_file_content(&worktree_for("with-hooks").join("marker.txt"));
 
     // With --no-hooks, the post-start command should be skipped
     snapshot_switch(
@@ -1788,14 +1848,8 @@ approved-commands = ["{}"]
     // but sleep briefly so a regression that incorrectly spawns it has time to
     // create the marker (per tests/AGENTS.md "Testing absence").
     std::thread::sleep(SLEEP_FOR_ABSENCE_CHECK);
-    let repo_name = repo.root_path().file_name().unwrap().to_str().unwrap();
-    let worktree = repo
-        .root_path()
-        .parent()
-        .unwrap()
-        .join(format!("{repo_name}.no-post-start"));
     assert!(
-        !worktree.join("marker.txt").exists(),
+        !worktree_for("no-post-start").join("marker.txt").exists(),
         "post-start hook should have been skipped, but marker.txt was created"
     );
 }
@@ -2289,6 +2343,41 @@ fn test_switch_detached_worktree_by_path(mut repo: TestRepo) {
     );
 }
 
+/// When the shell can't follow a switch to a detached worktree, the
+/// explicit-path hint addresses the worktree by path, not by its label.
+#[rstest]
+fn test_switch_detached_worktree_hint_uses_path(mut repo: TestRepo) {
+    let worktree_path = repo.add_worktree("feature-detached");
+    repo.detach_head_in_worktree("feature-detached");
+    // Installed integration plus the test binary's path-qualified argv[0]
+    // selects the explicit-path hint.
+    repo.configure_shell_integration();
+
+    let worktree_str = worktree_path.to_string_lossy().to_string();
+    let output = make_snapshot_cmd(&repo, "switch", &[&worktree_str], None)
+        .env("SHELL", "/bin/zsh")
+        .output()
+        .unwrap();
+
+    let stderr = String::from_utf8_lossy(&output.stderr)
+        .ansi_strip()
+        .into_owned();
+    assert!(output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("Worktree for detached worktree @")
+            && stderr.contains("but cannot change directory"),
+        "{stderr}"
+    );
+    // Windows invokes `wt.exe`, which gets its own, more targeted hint.
+    if cfg!(not(windows)) {
+        assert!(
+            stderr.contains("To change directory, run wt switch ")
+                && !stderr.contains("switch detached worktree"),
+            "{stderr}"
+        );
+    }
+}
+
 /// Switch to a detached worktree by relative path (#1661).
 /// Relative paths with directory separators (e.g., "../repo.feature") resolve
 /// against the directory wt was pointed at, which here is the process cwd.
@@ -2631,6 +2720,29 @@ fn test_switch_clobber_backs_up_stale_directory(repo: TestRepo) {
         std::fs::read_to_string(&stale_file).unwrap(),
         "stale content"
     );
+}
+
+/// `--clobber` refuses a directory that holds a worktree: backing it up would
+/// carry that worktree along and leave git listing it as prunable.
+#[rstest]
+fn test_switch_clobber_refuses_directory_holding_worktree(mut repo: TestRepo) {
+    let repo_name = repo.root_path().file_name().unwrap().to_str().unwrap();
+    let expected_path = repo
+        .root_path()
+        .parent()
+        .unwrap()
+        .join(format!("{repo_name}.clobber-nested"));
+    repo.add_worktree_at_path("inner", &expected_path.join("inner"));
+
+    snapshot_switch(
+        "switch_clobber_refuses_directory_holding_worktree",
+        &repo,
+        &["--create", "--clobber", "clobber-nested"],
+    );
+
+    let list = repo.git_output(&["worktree", "list", "--porcelain"]);
+    assert!(!list.contains("prunable"), "{list}");
+    assert!(expected_path.join("inner/.git").exists());
 }
 
 #[rstest]
@@ -3582,10 +3694,10 @@ fn test_switch_prs_dry_run_empty_gitlab(repo: TestRepo) {
 
 /// Helper to set up mock gh for PR tests with custom PR response.
 ///
-/// The response should be in `gh api repos/{owner}/{repo}/pulls/{number}` format:
-/// - `head.ref`, `head.repo.owner.login`, `head.repo.name`
-/// - `base.repo.owner.login`, `base.repo.name`
-/// - `html_url`
+/// The response is `gh pr view --json` output: `title`, `author.login`,
+/// `state`, `isDraft`, `headRefName`, `headRepository.name`,
+/// `headRepositoryOwner.login`, `isCrossRepository`, and `url`, whose path
+/// names the base repository.
 fn setup_mock_gh_for_pr(repo: &TestRepo, gh_response: &str) -> std::path::PathBuf {
     let mock_bin = repo.root_path().join("mock-bin");
     fs::create_dir_all(&mock_bin).unwrap();
@@ -3594,7 +3706,7 @@ fn setup_mock_gh_for_pr(repo: &TestRepo, gh_response: &str) -> std::path::PathBu
 
     MockConfig::new("gh")
         .version("gh version 2.0.0 (mock)")
-        .command("api", MockResponse::file("pr_response.json"))
+        .command("pr view", MockResponse::file("pr_response.json"))
         .command("_default", MockResponse::exit(1))
         .write(&mock_bin);
 
@@ -3608,25 +3720,7 @@ fn setup_mock_gh_for_pr(repo: &TestRepo, gh_response: &str) -> std::path::PathBu
 /// CLI).
 fn configure_mock_cli_env(cmd: &mut std::process::Command, mock_bin: &Path) {
     cmd.env("WORKTRUNK_TEST_MOCK_CONFIG_DIR", mock_bin);
-
-    // Find the actual PATH var name (case-insensitive on Windows) to avoid
-    // creating a duplicate entry with different case.
-    let (path_var_name, current_path) = std::env::vars_os()
-        .find(|(k, _)| k.eq_ignore_ascii_case("PATH"))
-        .map(|(k, v)| (k.to_string_lossy().into_owned(), Some(v)))
-        .unwrap_or(("PATH".to_string(), None));
-
-    let mut paths: Vec<std::path::PathBuf> = current_path
-        .as_deref()
-        .map(|p| std::env::split_paths(p).collect())
-        .unwrap_or_default();
-    paths.insert(0, mock_bin.to_path_buf());
-    let new_path = std::env::join_paths(&paths)
-        .unwrap()
-        .to_string_lossy()
-        .into_owned();
-
-    cmd.env(path_var_name, new_path);
+    crate::common::prepend_path(cmd, mock_bin);
 }
 
 #[rstest]
@@ -3639,12 +3733,14 @@ fn test_switch_pr_escapes_context_controls(#[from(repo_with_remote)] repo: TestR
     ]);
     let response = serde_json::json!({
         "title": "hello\n\u{1b}]52;c;YQ==\u{7} café",
-        "user": {"login": "alice\u{1b}[31m"},
-        "state": "open\r",
-        "draft": false,
-        "head": {"ref": "feature-auth", "repo": {"name": "test-repo", "owner": {"login": "owner"}}},
-        "base": {"ref": "main", "repo": {"name": "test-repo", "owner": {"login": "owner"}}},
-        "html_url": "https://github.com/owner/test-repo/pull/101"
+        "author": {"login": "alice\u{1b}[31m"},
+        "state": "OPEN\r",
+        "isDraft": false,
+        "headRefName": "feature-auth",
+        "headRepository": {"name": "test-repo"},
+        "headRepositoryOwner": {"login": "owner"},
+        "isCrossRepository": false,
+        "url": "https://github.com/owner/test-repo/pull/101"
     });
     let mock_bin = setup_mock_gh_for_pr(&repo, &response.to_string());
     let mut cmd = repo.wt_command();
@@ -3675,18 +3771,14 @@ fn test_switch_pr_create_conflict(#[from(repo_with_remote)] repo: TestRepo) {
     // Mock gh to return PR info (we fetch before checking --create to show branch name)
     let gh_response = r#"{
         "title": "Fix authentication bug in login flow",
-        "user": {"login": "alice"},
-        "state": "open",
-        "draft": false,
-        "head": {
-            "ref": "feature-auth",
-            "repo": {"name": "test-repo", "owner": {"login": "owner"}}
-        },
-        "base": {
-            "ref": "main",
-            "repo": {"name": "test-repo", "owner": {"login": "owner"}}
-        },
-        "html_url": "https://github.com/owner/test-repo/pull/101"
+        "author": {"login": "alice"},
+        "state": "OPEN",
+        "isDraft": false,
+        "headRefName": "feature-auth",
+        "headRepository": {"name": "test-repo"},
+        "headRepositoryOwner": {"login": "owner"},
+        "isCrossRepository": false,
+        "url": "https://github.com/owner/test-repo/pull/101"
     }"#;
 
     let mock_bin = setup_mock_gh_for_pr(&repo, gh_response);
@@ -3728,21 +3820,17 @@ fn test_switch_pr_same_repo_custom_ssh_user(#[from(repo_with_remote)] mut repo: 
     // 2. But we need git fetch to actually succeed using the local bare remote
     repo.run_git(&["config", &format!("url.{}.insteadOf", bare_url), github_url]);
 
-    // gh api repos/{owner}/{repo}/pulls/{number} format
+    // gh pr view --json output
     let gh_response = r#"{
         "title": "Fix authentication bug in login flow",
-        "user": {"login": "alice"},
-        "state": "open",
-        "draft": false,
-        "head": {
-            "ref": "feature-auth",
-            "repo": {"name": "test-repo", "owner": {"login": "owner"}}
-        },
-        "base": {
-            "ref": "main",
-            "repo": {"name": "test-repo", "owner": {"login": "owner"}}
-        },
-        "html_url": "https://github.com/owner/test-repo/pull/101"
+        "author": {"login": "alice"},
+        "state": "OPEN",
+        "isDraft": false,
+        "headRefName": "feature-auth",
+        "headRepository": {"name": "test-repo"},
+        "headRepositoryOwner": {"login": "owner"},
+        "isCrossRepository": false,
+        "url": "https://github.com/owner/test-repo/pull/101"
     }"#;
 
     let mock_bin = setup_mock_gh_for_pr(&repo, gh_response);
@@ -3801,18 +3889,14 @@ fn test_switch_pr_same_repo_limited_refspec(#[from(repo_with_remote)] mut repo: 
 
     let gh_response = r#"{
         "title": "Fix authentication bug in login flow",
-        "user": {"login": "alice"},
-        "state": "open",
-        "draft": false,
-        "head": {
-            "ref": "feature-auth",
-            "repo": {"name": "test-repo", "owner": {"login": "owner"}}
-        },
-        "base": {
-            "ref": "main",
-            "repo": {"name": "test-repo", "owner": {"login": "owner"}}
-        },
-        "html_url": "https://github.com/owner/test-repo/pull/101"
+        "author": {"login": "alice"},
+        "state": "OPEN",
+        "isDraft": false,
+        "headRefName": "feature-auth",
+        "headRepository": {"name": "test-repo"},
+        "headRepositoryOwner": {"login": "owner"},
+        "isCrossRepository": false,
+        "url": "https://github.com/owner/test-repo/pull/101"
     }"#;
 
     let mock_bin = setup_mock_gh_for_pr(&repo, gh_response);
@@ -3841,23 +3925,19 @@ fn test_switch_pr_same_repo_no_remote(#[from(repo_with_remote)] repo: TestRepo) 
         "https://github.com/contributor/test-repo.git",
     ]);
 
-    // gh api response says base.repo and head.repo are both owner/test-repo (same-repo PR)
+    // gh pr view says the PR is not cross-repository (same-repo PR)
     // but origin points to contributor/test-repo (different repo)
     // So find_remote_for_repo("owner", "test-repo") will fail
     let gh_response = r#"{
         "title": "Fix authentication bug in login flow",
-        "user": {"login": "alice"},
-        "state": "open",
-        "draft": false,
-        "head": {
-            "ref": "feature-auth",
-            "repo": {"name": "test-repo", "owner": {"login": "owner"}}
-        },
-        "base": {
-            "ref": "main",
-            "repo": {"name": "test-repo", "owner": {"login": "owner"}}
-        },
-        "html_url": "https://github.com/owner/test-repo/pull/101"
+        "author": {"login": "alice"},
+        "state": "OPEN",
+        "isDraft": false,
+        "headRefName": "feature-auth",
+        "headRepository": {"name": "test-repo"},
+        "headRepositoryOwner": {"login": "owner"},
+        "isCrossRepository": false,
+        "url": "https://github.com/owner/test-repo/pull/101"
     }"#;
 
     let mock_bin = setup_mock_gh_for_pr(&repo, gh_response);
@@ -3927,22 +4007,18 @@ fn test_switch_pr_fork(#[from(repo_with_remote)] repo: TestRepo) {
         "https://github.com/owner/test-repo.git",
     ]);
 
-    // gh api repos/{owner}/{repo}/pulls/{number} format
+    // gh pr view --json output
     // head.repo is the fork (contributor/test-repo), base.repo is the upstream (owner/test-repo)
     let gh_response = r#"{
         "title": "Add feature fix for edge case",
-        "user": {"login": "contributor"},
-        "state": "open",
-        "draft": false,
-        "head": {
-            "ref": "feature-fix",
-            "repo": {"name": "test-repo", "owner": {"login": "contributor"}}
-        },
-        "base": {
-            "ref": "main",
-            "repo": {"name": "test-repo", "owner": {"login": "owner"}}
-        },
-        "html_url": "https://github.com/owner/test-repo/pull/42"
+        "author": {"login": "contributor"},
+        "state": "OPEN",
+        "isDraft": false,
+        "headRefName": "feature-fix",
+        "headRepository": {"name": "test-repo"},
+        "headRepositoryOwner": {"login": "contributor"},
+        "isCrossRepository": true,
+        "url": "https://github.com/owner/test-repo/pull/42"
     }"#;
 
     let mock_bin = repo.root_path().join("mock-bin");
@@ -3951,7 +4027,7 @@ fn test_switch_pr_fork(#[from(repo_with_remote)] repo: TestRepo) {
     // The CLI supplies the protocol; record its arguments to verify that the
     // lookup selects the API host rather than a global preference.
     MockConfig::new("gh")
-        .command("api", MockResponse::output(gh_response))
+        .command("pr view", MockResponse::output(gh_response))
         .command("config get git_protocol", MockResponse::output("ssh\n"))
         .command("_default", MockResponse::exit(1))
         .write(&mock_bin);
@@ -3998,7 +4074,7 @@ fn test_switch_pr_fork(#[from(repo_with_remote)] repo: TestRepo) {
 #[rstest]
 fn test_switch_pr_fork_failure_keeps_existing_branch(#[from(repo_with_remote)] repo: TestRepo) {
     // Same fork-PR fixture as test_switch_pr_fork: refs/pull/42/head on the
-    // bare remote, origin redirected to a GitHub-style URL, `gh api` mocked.
+    // bare remote, origin redirected to a GitHub-style URL, `gh pr view` mocked.
     repo.run_git(&["checkout", "-b", "pr-source"]);
     fs::write(repo.root_path().join("pr-file.txt"), "PR content").unwrap();
     repo.run_git(&["add", "pr-file.txt"]);
@@ -4045,18 +4121,14 @@ fn test_switch_pr_fork_failure_keeps_existing_branch(#[from(repo_with_remote)] r
 
     let gh_response = r#"{
         "title": "Add feature fix for edge case",
-        "user": {"login": "contributor"},
-        "state": "open",
-        "draft": false,
-        "head": {
-            "ref": "feature-fix",
-            "repo": {"name": "test-repo", "owner": {"login": "contributor"}}
-        },
-        "base": {
-            "ref": "main",
-            "repo": {"name": "test-repo", "owner": {"login": "owner"}}
-        },
-        "html_url": "https://github.com/owner/test-repo/pull/42"
+        "author": {"login": "contributor"},
+        "state": "OPEN",
+        "isDraft": false,
+        "headRefName": "feature-fix",
+        "headRepository": {"name": "test-repo"},
+        "headRepositoryOwner": {"login": "contributor"},
+        "isCrossRepository": true,
+        "url": "https://github.com/owner/test-repo/pull/42"
     }"#;
     let mock_bin = setup_mock_gh_for_pr(&repo, gh_response);
 
@@ -4101,7 +4173,7 @@ fn test_switch_pr_fork_failure_keeps_existing_branch(#[from(repo_with_remote)] r
 #[rstest]
 fn test_switch_pr_fork_namespace_conflict(#[from(repo_with_remote)] repo: TestRepo) {
     // Same fork-PR fixture as test_switch_pr_fork: refs/pull/42/head on the
-    // bare remote, origin redirected to a GitHub-style URL, `gh api` mocked.
+    // bare remote, origin redirected to a GitHub-style URL, `gh pr view` mocked.
     repo.run_git(&["checkout", "-b", "pr-source"]);
     fs::write(repo.root_path().join("pr-file.txt"), "PR content").unwrap();
     repo.run_git(&["add", "pr-file.txt"]);
@@ -4126,18 +4198,14 @@ fn test_switch_pr_fork_namespace_conflict(#[from(repo_with_remote)] repo: TestRe
 
     let gh_response = r#"{
         "title": "Add feature fix for edge case",
-        "user": {"login": "contributor"},
-        "state": "open",
-        "draft": false,
-        "head": {
-            "ref": "feature-fix",
-            "repo": {"name": "test-repo", "owner": {"login": "contributor"}}
-        },
-        "base": {
-            "ref": "main",
-            "repo": {"name": "test-repo", "owner": {"login": "owner"}}
-        },
-        "html_url": "https://github.com/owner/test-repo/pull/42"
+        "author": {"login": "contributor"},
+        "state": "OPEN",
+        "isDraft": false,
+        "headRefName": "feature-fix",
+        "headRepository": {"name": "test-repo"},
+        "headRepositoryOwner": {"login": "contributor"},
+        "isCrossRepository": true,
+        "url": "https://github.com/owner/test-repo/pull/42"
     }"#;
     let mock_bin = setup_mock_gh_for_pr(&repo, gh_response);
 
@@ -4172,7 +4240,7 @@ fn test_switch_pr_fork_namespace_conflict(#[from(repo_with_remote)] repo: TestRe
 #[rstest]
 fn test_switch_pr_hooks_see_pr_vars(#[from(repo_with_remote)] repo: TestRepo) {
     // Set up the same fork-PR scenario as test_switch_pr_fork: a refs/pull/42/head on the
-    // bare remote, origin redirected to GitHub-style URL, and `gh api` mocked.
+    // bare remote, origin redirected to GitHub-style URL, and `gh pr view` mocked.
     repo.run_git(&["checkout", "-b", "pr-source"]);
     fs::write(repo.root_path().join("pr-file.txt"), "PR content").unwrap();
     repo.run_git(&["add", "pr-file.txt"]);
@@ -4229,18 +4297,14 @@ post-switch = "echo 'pr_number={{ pr_number }} pr_url={{ pr_url }}' > {{ repo_pa
 
     let gh_response = r#"{
         "title": "Add feature fix for edge case",
-        "user": {"login": "contributor"},
-        "state": "open",
-        "draft": false,
-        "head": {
-            "ref": "feature-fix",
-            "repo": {"name": "test-repo", "owner": {"login": "contributor"}}
-        },
-        "base": {
-            "ref": "main",
-            "repo": {"name": "test-repo", "owner": {"login": "owner"}}
-        },
-        "html_url": "https://github.com/owner/test-repo/pull/42"
+        "author": {"login": "contributor"},
+        "state": "OPEN",
+        "isDraft": false,
+        "headRefName": "feature-fix",
+        "headRepository": {"name": "test-repo"},
+        "headRepositoryOwner": {"login": "contributor"},
+        "isCrossRepository": true,
+        "url": "https://github.com/owner/test-repo/pull/42"
     }"#;
     let mock_bin = setup_mock_gh_for_pr(&repo, gh_response);
 
@@ -4305,18 +4369,14 @@ post-switch = "echo 'branch={{ branch }} target={{ target }} pr_number={{ pr_num
 
     let gh_response = r#"{
         "title": "Fix authentication bug in login flow",
-        "user": {"login": "alice"},
-        "state": "open",
-        "draft": false,
-        "head": {
-            "ref": "feature-auth",
-            "repo": {"name": "test-repo", "owner": {"login": "owner"}}
-        },
-        "base": {
-            "ref": "main",
-            "repo": {"name": "test-repo", "owner": {"login": "owner"}}
-        },
-        "html_url": "https://github.com/owner/test-repo/pull/101"
+        "author": {"login": "alice"},
+        "state": "OPEN",
+        "isDraft": false,
+        "headRefName": "feature-auth",
+        "headRepository": {"name": "test-repo"},
+        "headRepositoryOwner": {"login": "owner"},
+        "isCrossRepository": false,
+        "url": "https://github.com/owner/test-repo/pull/101"
     }"#;
     let mock_bin = setup_mock_gh_for_pr(&repo, gh_response);
 
@@ -4363,18 +4423,14 @@ fn test_switch_pr_existing_worktree_hooks_see_pr_vars(#[from(repo_with_remote)] 
 
     let gh_response = r#"{
         "title": "Fix authentication bug in login flow",
-        "user": {"login": "alice"},
-        "state": "open",
-        "draft": false,
-        "head": {
-            "ref": "feature-auth",
-            "repo": {"name": "test-repo", "owner": {"login": "owner"}}
-        },
-        "base": {
-            "ref": "main",
-            "repo": {"name": "test-repo", "owner": {"login": "owner"}}
-        },
-        "html_url": "https://github.com/owner/test-repo/pull/101"
+        "author": {"login": "alice"},
+        "state": "OPEN",
+        "isDraft": false,
+        "headRefName": "feature-auth",
+        "headRepository": {"name": "test-repo"},
+        "headRepositoryOwner": {"login": "owner"},
+        "isCrossRepository": false,
+        "url": "https://github.com/owner/test-repo/pull/101"
     }"#;
     let mock_bin = setup_mock_gh_for_pr(&repo, gh_response);
 
@@ -4447,7 +4503,7 @@ post-switch = "echo 'target={{ target }} pr_number={{ pr_number }} pr_url={{ pr_
 fn test_switch_pr_reads_invoking_worktree_config(#[from(repo_with_remote)] repo: TestRepo) {
     // Fork-PR scenario (mirrors `test_switch_pr_hooks_see_pr_vars`): a
     // refs/pull/42/head on the bare remote, origin redirected to a GitHub URL,
-    // `gh api` mocked. The PR commit carries its own `.config/wt.toml`.
+    // `gh pr view` mocked. The PR commit carries its own `.config/wt.toml`.
     repo.run_git(&["checkout", "-b", "pr-source"]);
     fs::write(repo.root_path().join("pr-file.txt"), "PR content").unwrap();
     fs::create_dir_all(repo.root_path().join(".config")).unwrap();
@@ -4505,18 +4561,14 @@ fn test_switch_pr_reads_invoking_worktree_config(#[from(repo_with_remote)] repo:
 
     let gh_response = r#"{
         "title": "Add feature fix for edge case",
-        "user": {"login": "contributor"},
-        "state": "open",
-        "draft": false,
-        "head": {
-            "ref": "feature-fix",
-            "repo": {"name": "test-repo", "owner": {"login": "contributor"}}
-        },
-        "base": {
-            "ref": "main",
-            "repo": {"name": "test-repo", "owner": {"login": "owner"}}
-        },
-        "html_url": "https://github.com/owner/test-repo/pull/42"
+        "author": {"login": "contributor"},
+        "state": "OPEN",
+        "isDraft": false,
+        "headRefName": "feature-fix",
+        "headRepository": {"name": "test-repo"},
+        "headRepositoryOwner": {"login": "contributor"},
+        "isCrossRepository": true,
+        "url": "https://github.com/owner/test-repo/pull/42"
     }"#;
     let mock_bin = setup_mock_gh_for_pr(&repo, gh_response);
 
@@ -4587,23 +4639,19 @@ fn test_switch_pr_fork_no_upstream_remote(#[from(repo_with_remote)] repo: TestRe
         "https://github.com/contributor/test-repo.git",
     ]);
 
-    // gh api response says base.repo is owner/test-repo (the upstream)
+    // gh pr view says the base repository is owner/test-repo (the upstream)
     // but origin points to contributor/test-repo (the fork)
     // So find_remote_for_repo("owner", "test-repo") will fail
     let gh_response = r#"{
         "title": "Add feature fix for edge case",
-        "user": {"login": "contributor"},
-        "state": "open",
-        "draft": false,
-        "head": {
-            "ref": "feature-fix",
-            "repo": {"name": "test-repo", "owner": {"login": "contributor"}}
-        },
-        "base": {
-            "ref": "main",
-            "repo": {"name": "test-repo", "owner": {"login": "owner"}}
-        },
-        "html_url": "https://github.com/owner/test-repo/pull/42"
+        "author": {"login": "contributor"},
+        "state": "OPEN",
+        "isDraft": false,
+        "headRefName": "feature-fix",
+        "headRepository": {"name": "test-repo"},
+        "headRepositoryOwner": {"login": "contributor"},
+        "isCrossRepository": true,
+        "url": "https://github.com/owner/test-repo/pull/42"
     }"#;
 
     let mock_bin = setup_mock_gh_for_pr(&repo, gh_response);
@@ -4616,115 +4664,6 @@ fn test_switch_pr_fork_no_upstream_remote(#[from(repo_with_remote)] repo: TestRe
     });
 }
 
-/// Test fork PR when origin points to fork but `gh repo set-default` is configured
-///
-/// User scenario:
-/// 1. User forked owner/test-repo to contributor/test-repo
-/// 2. User cloned their fork, so origin = contributor/test-repo
-/// 3. User added upstream remote pointing to owner/test-repo
-/// 4. User ran `gh repo set-default owner/test-repo`
-/// 5. User runs `wt switch pr:42` where the PR is on owner/test-repo
-/// 6. Worktrunk queries the gh default repo instead of origin → success
-#[rstest]
-fn test_switch_pr_fork_gh_default_repo(#[from(repo_with_remote)] repo: TestRepo) {
-    // Create a PR ref on the remote
-    repo.run_git(&["checkout", "-b", "pr-source"]);
-    fs::write(repo.root_path().join("pr-file.txt"), "PR content").unwrap();
-    repo.run_git(&["add", "pr-file.txt"]);
-    repo.run_git(&["commit", "-m", "PR commit"]);
-
-    let commit_sha = repo
-        .git_command()
-        .args(["rev-parse", "HEAD"])
-        .run()
-        .unwrap();
-    let sha = String::from_utf8_lossy(&commit_sha.stdout)
-        .trim()
-        .to_string();
-
-    repo.run_git(&["push", "origin", &format!("{}:refs/pull/42/head", sha)]);
-    repo.run_git(&["checkout", "main"]);
-
-    // Get the bare remote's actual URL before modifying remotes
-    let bare_url = String::from_utf8_lossy(
-        &repo
-            .git_command()
-            .args(["config", "remote.origin.url"])
-            .run()
-            .unwrap()
-            .stdout,
-    )
-    .trim()
-    .to_string();
-
-    // Set origin to the FORK (contributor's repo) — this is the bug scenario
-    repo.run_git(&[
-        "remote",
-        "set-url",
-        "origin",
-        "https://github.com/contributor/test-repo.git",
-    ]);
-
-    // Add upstream remote pointing to the parent repo
-    repo.run_git(&[
-        "remote",
-        "add",
-        "upstream",
-        "https://github.com/owner/test-repo.git",
-    ]);
-
-    // Redirect both GitHub URLs to the local bare remote for git operations
-    repo.run_git(&[
-        "config",
-        &format!("url.{}.insteadOf", bare_url),
-        "https://github.com/contributor/test-repo.git",
-    ]);
-    repo.run_git(&[
-        "config",
-        "--add",
-        &format!("url.{}.insteadOf", bare_url),
-        "https://github.com/owner/test-repo.git",
-    ]);
-
-    // Cross-repo PR: head is contributor's fork, base is owner's repo
-    let gh_response = r#"{
-        "title": "Add feature fix for edge case",
-        "user": {"login": "contributor"},
-        "state": "open",
-        "draft": false,
-        "head": {
-            "ref": "feature-fix",
-            "repo": {"name": "test-repo", "owner": {"login": "contributor"}}
-        },
-        "base": {
-            "ref": "main",
-            "repo": {"name": "test-repo", "owner": {"login": "owner"}}
-        },
-        "html_url": "https://github.com/owner/test-repo/pull/42"
-    }"#;
-
-    let mock_bin = repo.root_path().join("mock-bin");
-    fs::create_dir_all(&mock_bin).unwrap();
-    fs::write(mock_bin.join("pr_response.json"), gh_response).unwrap();
-
-    MockConfig::new("gh")
-        .version("gh version 2.0.0 (mock)")
-        .command(
-            "repo set-default --view",
-            MockResponse::output("owner/test-repo\n"),
-        )
-        .command("api", MockResponse::file("pr_response.json"))
-        .command("_default", MockResponse::exit(1))
-        .write(&mock_bin);
-
-    let settings = setup_snapshot_settings(&repo);
-    settings.bind(|| {
-        let mut cmd = make_snapshot_cmd(&repo, "switch", &["pr:42"], None);
-        configure_mock_cli_env(&mut cmd, &mock_bin);
-        assert_cmd_snapshot!("switch_pr_fork_gh_default", cmd);
-    });
-}
-
 /// Test error when PR is not found
 #[rstest]
 fn test_switch_pr_not_found(#[from(repo_with_remote)] repo: TestRepo) {
@@ -4732,14 +4671,15 @@ fn test_switch_pr_not_found(#[from(repo_with_remote)] repo: TestRepo) {
     let mock_bin = repo.root_path().join("mock-bin");
     fs::create_dir_all(&mock_bin).unwrap();
 
-    // Configure gh api to return error for PR not found (JSON on stdout, human-readable on stderr)
+    // `gh pr view` reports a missing PR as a GraphQL error on stderr.
     MockConfig::new("gh")
         .version("gh version 2.0.0 (mock)")
         .command(
-            "api",
-            MockResponse::output(r#"{"message":"Not Found","status":"404"}"#)
-                .with_stderr("gh: Not Found (HTTP 404)")
-                .with_exit_code(1),
+            "pr view",
+            MockResponse::stderr(
+                "GraphQL: Could not resolve to a PullRequest with the number of 9999. (repository.pullRequest)",
+            )
+            .with_exit_code(1),
         )
         .command("_default", MockResponse::exit(1))
         .write(&mock_bin);
@@ -4752,43 +4692,10 @@ fn test_switch_pr_not_found(#[from(repo_with_remote)] repo: TestRepo) {
     });
 }
 
-/// A 404 is the one GitHub failure worded by us rather than forwarded from
-/// `gh`, because it answers about an owner/repo we chose — so the message has to
-/// name where that choice came from. With `gh repo set-default` configured, that
-/// is the default, and the hint names the command that changes it.
-#[rstest]
-fn test_switch_pr_not_found_gh_default(#[from(repo_with_remote)] repo: TestRepo) {
-    set_github_remote_url(&repo);
-    let mock_bin = repo.root_path().join("mock-bin");
-    fs::create_dir_all(&mock_bin).unwrap();
-
-    MockConfig::new("gh")
-        .version("gh version 2.0.0 (mock)")
-        .command(
-            "repo set-default --view",
-            MockResponse::output("owner/other-repo\n"),
-        )
-        .command(
-            "api",
-            MockResponse::output(r#"{"message":"Not Found","status":"404"}"#)
-                .with_stderr("gh: Not Found (HTTP 404)")
-                .with_exit_code(1),
-        )
-        .command("_default", MockResponse::exit(1))
-        .write(&mock_bin);
-
-    let settings = setup_snapshot_settings(&repo);
-    settings.bind(|| {
-        let mut cmd = make_snapshot_cmd(&repo, "switch", &["pr:9999"], None);
-        configure_mock_cli_env(&mut cmd, &mock_bin);
-        assert_cmd_snapshot!("switch_pr_not_found_gh_default", cmd);
-    });
-}
-
 /// Regression: when the GitHub remote is *non-primary* (origin is GitLab,
-/// `upstream` is GitHub), `wt switch pr:N` must derive owner/repo from the
-/// GitHub remote, not the primary. The mock answers only the upstream's API
-/// path; the old code queried the gitlab origin's path and hit `_default`.
+/// `upstream` is GitHub), `wt switch pr:N` must fetch the PR branch from the
+/// GitHub remote that matches the base repository gh reports, not from the
+/// primary remote.
 #[rstest]
 fn test_switch_pr_uses_nonprimary_github_remote(#[from(repo_with_remote)] mut repo: TestRepo) {
     repo.add_worktree("feature-auth");
@@ -4805,7 +4712,7 @@ fn test_switch_pr_uses_nonprimary_github_remote(#[from(repo_with_remote)] mut re
     .trim()
     .to_string();
 
-    // origin is GitLab (non-GitHub) — must NOT be used for the gh api path.
+    // origin is GitLab (non-GitHub) — must NOT be used for the PR fetch.
     repo.run_git(&[
         "remote",
         "set-url",
@@ -4832,23 +4739,20 @@ fn test_switch_pr_uses_nonprimary_github_remote(#[from(repo_with_remote)] mut re
         mock_bin.join("pr_response.json"),
         r#"{
             "title": "Fix auth",
-            "user": {"login": "alice"},
-            "state": "open",
-            "draft": false,
-            "head": {"ref": "feature-auth", "repo": {"name": "uprepo", "owner": {"login": "upowner"}}},
-            "base": {"ref": "main", "repo": {"name": "uprepo", "owner": {"login": "upowner"}}},
-            "html_url": "https://github.com/upowner/uprepo/pull/77"
+            "author": {"login": "alice"},
+            "state": "OPEN",
+            "isDraft": false,
+            "headRefName": "feature-auth",
+            "headRepository": {"name": "uprepo"},
+            "headRepositoryOwner": {"login": "upowner"},
+            "isCrossRepository": false,
+            "url": "https://github.com/upowner/uprepo/pull/77"
         }"#,
     )
     .unwrap();
-    // Only answer the *upstream* repo's API path. If owner/repo were derived
-    // from the gitlab origin, the path would differ and hit `_default` (exit 1).
     MockConfig::new("gh")
         .version("gh version 2.0.0 (mock)")
-        .command(
-            "api repos/upowner/uprepo/pulls/77",
-            MockResponse::file("pr_response.json"),
-        )
+        .command("pr view 77", MockResponse::file("pr_response.json"))
         .command("_default", MockResponse::exit(1))
         .write(&mock_bin);
 
@@ -4865,26 +4769,22 @@ fn test_switch_pr_uses_nonprimary_github_remote(#[from(repo_with_remote)] mut re
     );
 }
 
-/// Test error when fork was deleted (head.repo is null)
+/// Test error when fork was deleted (headRepository is null)
 #[rstest]
 fn test_switch_pr_deleted_fork(#[from(repo_with_remote)] repo: TestRepo) {
     set_github_remote_url(&repo);
-    // gh api repos/{owner}/{repo}/pulls/{number} format with null head.repo
+    // gh pr view --json output with null headRepository (deleted fork)
     // This happens when the fork that the PR was opened from has been deleted
     let gh_response = r#"{
         "title": "Add feature fix for edge case",
-        "user": {"login": "contributor"},
-        "state": "open",
-        "draft": false,
-        "head": {
-            "ref": "feature-fix",
-            "repo": null
-        },
-        "base": {
-            "ref": "main",
-            "repo": {"name": "test-repo", "owner": {"login": "owner"}}
-        },
-        "html_url": "https://github.com/owner/test-repo/pull/42"
+        "author": {"login": "contributor"},
+        "state": "OPEN",
+        "isDraft": false,
+        "headRefName": "feature-fix",
+        "headRepository": null,
+        "headRepositoryOwner": {"login": "contributor"},
+        "isCrossRepository": true,
+        "url": "https://github.com/owner/test-repo/pull/42"
     }"#;
 
     let mock_bin = setup_mock_gh_for_pr(&repo, gh_response);
@@ -4941,18 +4841,14 @@ fn test_switch_base_pr_same_repo(#[from(repo_with_remote)] mut repo: TestRepo) {
 
     let gh_response = r#"{
         "title": "Fix authentication bug in login flow",
-        "user": {"login": "alice"},
-        "state": "open",
-        "draft": false,
-        "head": {
-            "ref": "feature-auth",
-            "repo": {"name": "test-repo", "owner": {"login": "owner"}}
-        },
-        "base": {
-            "ref": "main",
-            "repo": {"name": "test-repo", "owner": {"login": "owner"}}
-        },
-        "html_url": "https://github.com/owner/test-repo/pull/101"
+        "author": {"login": "alice"},
+        "state": "OPEN",
+        "isDraft": false,
+        "headRefName": "feature-auth",
+        "headRepository": {"name": "test-repo"},
+        "headRepositoryOwner": {"login": "owner"},
+        "isCrossRepository": false,
+        "url": "https://github.com/owner/test-repo/pull/101"
     }"#;
 
     let mock_bin = setup_mock_gh_for_pr(&repo, gh_response);
@@ -5012,18 +4908,14 @@ fn test_switch_base_pr_sets_upstream(#[from(repo_with_remote)] mut repo: TestRep
     let gh_response = format!(
         r#"{{
         "title": "Some PR title",
-        "user": {{"login": "alice"}},
-        "state": "open",
-        "draft": false,
-        "head": {{
-            "ref": "{pr_source_branch}",
-            "repo": {{"name": "test-repo", "owner": {{"login": "owner"}}}}
-        }},
-        "base": {{
-            "ref": "main",
-            "repo": {{"name": "test-repo", "owner": {{"login": "owner"}}}}
-        }},
-        "html_url": "https://github.com/owner/test-repo/pull/2648"
+        "author": {{"login": "alice"}},
+        "state": "OPEN",
+        "isDraft": false,
+        "headRefName": "{pr_source_branch}",
+        "headRepository": {{"name": "test-repo"}},
+        "headRepositoryOwner": {{"login": "owner"}},
+        "isCrossRepository": false,
+        "url": "https://github.com/owner/test-repo/pull/2648"
     }}"#
     );
 
@@ -5091,18 +4983,14 @@ fn test_switch_base_pr_source_branch_remote_only(#[from(repo_with_remote)] repo:
 
     let gh_response = r#"{
         "title": "Fix authentication bug in login flow",
-        "user": {"login": "alice"},
-        "state": "open",
-        "draft": false,
-        "head": {
-            "ref": "feature-auth",
-            "repo": {"name": "test-repo", "owner": {"login": "owner"}}
-        },
-        "base": {
-            "ref": "main",
-            "repo": {"name": "test-repo", "owner": {"login": "owner"}}
-        },
-        "html_url": "https://github.com/owner/test-repo/pull/101"
+        "author": {"login": "alice"},
+        "state": "OPEN",
+        "isDraft": false,
+        "headRefName": "feature-auth",
+        "headRepository": {"name": "test-repo"},
+        "headRepositoryOwner": {"login": "owner"},
+        "isCrossRepository": false,
+        "url": "https://github.com/owner/test-repo/pull/101"
     }"#;
     let mock_bin = setup_mock_gh_for_pr(&repo, gh_response);
 
@@ -5187,18 +5075,14 @@ fn test_switch_base_pr_fork(#[from(repo_with_remote)] repo: TestRepo) {
     // head.repo differs from base.repo → fork PR
     let gh_response = r#"{
         "title": "Add feature fix for edge case",
-        "user": {"login": "contributor"},
-        "state": "open",
-        "draft": false,
-        "head": {
-            "ref": "feature-fix",
-            "repo": {"name": "test-repo", "owner": {"login": "contributor"}}
-        },
-        "base": {
-            "ref": "main",
-            "repo": {"name": "test-repo", "owner": {"login": "owner"}}
-        },
-        "html_url": "https://github.com/owner/test-repo/pull/42"
+        "author": {"login": "contributor"},
+        "state": "OPEN",
+        "isDraft": false,
+        "headRefName": "feature-fix",
+        "headRepository": {"name": "test-repo"},
+        "headRepositoryOwner": {"login": "contributor"},
+        "isCrossRepository": true,
+        "url": "https://github.com/owner/test-repo/pull/42"
     }"#;
 
     let mock_bin = setup_mock_gh_for_pr(&repo, gh_response);
@@ -5334,21 +5218,17 @@ fn test_switch_pr_fork_existing_same_pr(#[from(repo_with_remote)] repo: TestRepo
         "refs/pull/42/head",
     ]);
 
-    // gh api repos/{owner}/{repo}/pulls/{number} format
+    // gh pr view --json output
     let gh_response = r#"{
         "title": "Add feature fix for edge case",
-        "user": {"login": "contributor"},
-        "state": "open",
-        "draft": false,
-        "head": {
-            "ref": "feature-fix",
-            "repo": {"name": "test-repo", "owner": {"login": "contributor"}}
-        },
-        "base": {
-            "ref": "main",
-            "repo": {"name": "test-repo", "owner": {"login": "owner"}}
-        },
-        "html_url": "https://github.com/owner/test-repo/pull/42"
+        "author": {"login": "contributor"},
+        "state": "OPEN",
+        "isDraft": false,
+        "headRefName": "feature-fix",
+        "headRepository": {"name": "test-repo"},
+        "headRepositoryOwner": {"login": "contributor"},
+        "isCrossRepository": true,
+        "url": "https://github.com/owner/test-repo/pull/42"
     }"#;
 
     let mock_bin = setup_mock_gh_for_pr(&repo, gh_response);
@@ -5419,21 +5299,17 @@ fn test_switch_pr_fork_existing_different_pr(#[from(repo_with_remote)] repo: Tes
         "https://github.com/owner/test-repo.git",
     ]);
 
-    // gh api repos/{owner}/{repo}/pulls/{number} format
+    // gh pr view --json output
     let gh_response = r#"{
         "title": "Add feature fix for edge case",
-        "user": {"login": "contributor"},
-        "state": "open",
-        "draft": false,
-        "head": {
-            "ref": "feature-fix",
-            "repo": {"name": "test-repo", "owner": {"login": "contributor"}}
-        },
-        "base": {
-            "ref": "main",
-            "repo": {"name": "test-repo", "owner": {"login": "owner"}}
-        },
-        "html_url": "https://github.com/owner/test-repo/pull/42"
+        "author": {"login": "contributor"},
+        "state": "OPEN",
+        "isDraft": false,
+        "headRefName": "feature-fix",
+        "headRepository": {"name": "test-repo"},
+        "headRepositoryOwner": {"login": "contributor"},
+        "isCrossRepository": true,
+        "url": "https://github.com/owner/test-repo/pull/42"
     }"#;
 
     let mock_bin = setup_mock_gh_for_pr(&repo, gh_response);
@@ -5508,18 +5384,14 @@ fn test_switch_pr_fork_existing_same_pr_wrong_remote(#[from(repo_with_remote)] m
 
     let gh_response = r#"{
         "title": "Add feature fix for edge case",
-        "user": {"login": "contributor"},
-        "state": "open",
-        "draft": false,
-        "head": {
-            "ref": "feature-fix",
-            "repo": {"name": "test-repo", "owner": {"login": "contributor"}}
-        },
-        "base": {
-            "ref": "main",
-            "repo": {"name": "test-repo", "owner": {"login": "owner"}}
-        },
-        "html_url": "https://github.com/owner/test-repo/pull/42"
+        "author": {"login": "contributor"},
+        "state": "OPEN",
+        "isDraft": false,
+        "headRefName": "feature-fix",
+        "headRepository": {"name": "test-repo"},
+        "headRepositoryOwner": {"login": "contributor"},
+        "isCrossRepository": true,
+        "url": "https://github.com/owner/test-repo/pull/42"
     }"#;
 
     let mock_bin = setup_mock_gh_for_pr(&repo, gh_response);
@@ -5586,21 +5458,17 @@ fn test_switch_pr_fork_existing_no_tracking(#[from(repo_with_remote)] repo: Test
         "https://github.com/owner/test-repo.git",
     ]);
 
-    // gh api repos/{owner}/{repo}/pulls/{number} format
+    // gh pr view --json output
     let gh_response = r#"{
         "title": "Add feature fix for edge case",
-        "user": {"login": "contributor"},
-        "state": "open",
-        "draft": false,
-        "head": {
-            "ref": "feature-fix",
-            "repo": {"name": "test-repo", "owner": {"login": "contributor"}}
-        },
-        "base": {
-            "ref": "main",
-            "repo": {"name": "test-repo", "owner": {"login": "owner"}}
-        },
-        "html_url": "https://github.com/owner/test-repo/pull/42"
+        "author": {"login": "contributor"},
+        "state": "OPEN",
+        "isDraft": false,
+        "headRefName": "feature-fix",
+        "headRepository": {"name": "test-repo"},
+        "headRepositoryOwner": {"login": "contributor"},
+        "isCrossRepository": true,
+        "url": "https://github.com/owner/test-repo/pull/42"
     }"#;
 
     let mock_bin = setup_mock_gh_for_pr(&repo, gh_response);
@@ -5674,18 +5542,14 @@ fn test_switch_pr_fork_prefixed_exists_same_pr(#[from(repo_with_remote)] repo: T
 
     let gh_response = r#"{
         "title": "Add feature fix for edge case",
-        "user": {"login": "contributor"},
-        "state": "open",
-        "draft": false,
-        "head": {
-            "ref": "feature-fix",
-            "repo": {"name": "test-repo", "owner": {"login": "contributor"}}
-        },
-        "base": {
-            "ref": "main",
-            "repo": {"name": "test-repo", "owner": {"login": "owner"}}
-        },
-        "html_url": "https://github.com/owner/test-repo/pull/42"
+        "author": {"login": "contributor"},
+        "state": "OPEN",
+        "isDraft": false,
+        "headRefName": "feature-fix",
+        "headRepository": {"name": "test-repo"},
+        "headRepositoryOwner": {"login": "contributor"},
+        "isCrossRepository": true,
+        "url": "https://github.com/owner/test-repo/pull/42"
     }"#;
 
     let mock_bin = setup_mock_gh_for_pr(&repo, gh_response);
@@ -5744,18 +5608,14 @@ fn test_switch_pr_fork_prefixed_exists_different_pr(#[from(repo_with_remote)] re
 
     let gh_response = r#"{
         "title": "Add feature fix for edge case",
-        "user": {"login": "contributor"},
-        "state": "open",
-        "draft": false,
-        "head": {
-            "ref": "feature-fix",
-            "repo": {"name": "test-repo", "owner": {"login": "contributor"}}
-        },
-        "base": {
-            "ref": "main",
-            "repo": {"name": "test-repo", "owner": {"login": "owner"}}
-        },
-        "html_url": "https://github.com/owner/test-repo/pull/42"
+        "author": {"login": "contributor"},
+        "state": "OPEN",
+        "isDraft": false,
+        "headRefName": "feature-fix",
+        "headRepository": {"name": "test-repo"},
+        "headRepositoryOwner": {"login": "contributor"},
+        "isCrossRepository": true,
+        "url": "https://github.com/owner/test-repo/pull/42"
     }"#;
 
     let mock_bin = setup_mock_gh_for_pr(&repo, gh_response);
@@ -5775,14 +5635,13 @@ fn test_switch_pr_not_authenticated(#[from(repo_with_remote)] repo: TestRepo) {
     let mock_bin = repo.root_path().join("mock-bin");
     fs::create_dir_all(&mock_bin).unwrap();
 
-    // Configure gh api to return auth error (JSON on stdout, human-readable on stderr)
+    // `gh` exits 4 when it holds no login for the host.
     MockConfig::new("gh")
         .version("gh version 2.0.0 (mock)")
         .command(
-            "api",
-            MockResponse::output(r#"{"message":"Requires authentication","status":"401"}"#)
-                .with_stderr("gh: Requires authentication (HTTP 401)")
-                .with_exit_code(1),
+            "pr view",
+            MockResponse::stderr("To get started with GitHub CLI, please run:  gh auth login")
+                .with_exit_code(4),
         )
         .command("_default", MockResponse::exit(1))
         .write(&mock_bin);
@@ -5802,16 +5661,13 @@ fn test_switch_pr_rate_limit(#[from(repo_with_remote)] repo: TestRepo) {
     let mock_bin = repo.root_path().join("mock-bin");
     fs::create_dir_all(&mock_bin).unwrap();
 
-    // Configure gh api to return rate limit error (JSON on stdout, human-readable on stderr)
+    // `gh pr view` reports a rate limit as a GraphQL error on stderr.
     MockConfig::new("gh")
         .version("gh version 2.0.0 (mock)")
         .command(
-            "api",
-            MockResponse::output(
-                r#"{"message":"API rate limit exceeded for user","status":"403"}"#,
-            )
-            .with_stderr("gh: API rate limit exceeded (HTTP 403)")
-            .with_exit_code(1),
+            "pr view",
+            MockResponse::stderr("GraphQL: API rate limit exceeded for user ID 1.")
+                .with_exit_code(1),
         )
         .command("_default", MockResponse::exit(1))
         .write(&mock_bin);
@@ -5831,10 +5687,10 @@ fn test_switch_pr_invalid_json(#[from(repo_with_remote)] repo: TestRepo) {
     let mock_bin = repo.root_path().join("mock-bin");
     fs::create_dir_all(&mock_bin).unwrap();
 
-    // Configure gh api to return invalid JSON
+    // Configure gh pr view to return invalid JSON
     MockConfig::new("gh")
         .version("gh version 2.0.0 (mock)")
-        .command("api", MockResponse::output("not valid json {{{"))
+        .command("pr view", MockResponse::output("not valid json {{{"))
         .command("_default", MockResponse::exit(1))
         .write(&mock_bin);
 
@@ -5853,11 +5709,11 @@ fn test_switch_pr_network_error(#[from(repo_with_remote)] repo: TestRepo) {
     let mock_bin = repo.root_path().join("mock-bin");
     fs::create_dir_all(&mock_bin).unwrap();
 
-    // Configure gh api to return network error (no JSON, just stderr for network failures)
+    // Configure gh pr view to return a network error on stderr
     MockConfig::new("gh")
         .version("gh version 2.0.0 (mock)")
         .command(
-            "api",
+            "pr view",
             MockResponse::stderr("connection refused: network is unreachable").with_exit_code(1),
         )
         .command("_default", MockResponse::exit(1))
@@ -5878,14 +5734,17 @@ fn test_switch_pr_unknown_error(#[from(repo_with_remote)] repo: TestRepo) {
     let mock_bin = repo.root_path().join("mock-bin");
     fs::create_dir_all(&mock_bin).unwrap();
 
-    // Configure gh api to return an unrecognized multi-line error
+    // Configure gh pr view to return an unrecognized multi-line error
     // (realistic errors from gh often include context on multiple lines)
     let error_message = "error: unexpected API response\n\
                          code: 500\n\
                          message: Internal server error";
     MockConfig::new("gh")
         .version("gh version 2.0.0 (mock)")
-        .command("api", MockResponse::stderr(error_message).with_exit_code(1))
+        .command(
+            "pr view",
+            MockResponse::stderr(error_message).with_exit_code(1),
+        )
         .command("_default", MockResponse::exit(1))
         .write(&mock_bin);
 
@@ -5907,23 +5766,19 @@ fn test_switch_pr_empty_branch(#[from(repo_with_remote)] repo: TestRepo) {
     // Configure gh to return valid JSON but with empty branch name (head.ref is "")
     let gh_response = r#"{
         "title": "PR with empty branch",
-        "user": {"login": "contributor"},
-        "state": "open",
-        "draft": false,
-        "head": {
-            "ref": "",
-            "repo": {"name": "test-repo", "owner": {"login": "contributor"}}
-        },
-        "base": {
-            "ref": "main",
-            "repo": {"name": "test-repo", "owner": {"login": "owner"}}
-        },
-        "html_url": "https://github.com/owner/test-repo/pull/101"
+        "author": {"login": "contributor"},
+        "state": "OPEN",
+        "isDraft": false,
+        "headRefName": "",
+        "headRepository": {"name": "test-repo"},
+        "headRepositoryOwner": {"login": "contributor"},
+        "isCrossRepository": true,
+        "url": "https://github.com/owner/test-repo/pull/101"
     }"#;
 
     MockConfig::new("gh")
         .version("gh version 2.0.0 (mock)")
-        .command("api", MockResponse::output(gh_response))
+        .command("pr view", MockResponse::output(gh_response))
         .command("_default", MockResponse::exit(1))
         .write(&mock_bin);
 
@@ -6330,10 +6185,15 @@ fn test_switch_pr_forge_platform_invalid_bails(#[from(repo_with_remote)] repo: T
 
 /// Malformed project config must fail closed before `pr:` forge fallback.
 /// Otherwise an intended `forge.platform` override on an opaque/self-hosted
-/// remote can be ignored and route to the wrong CLI.
+/// remote can be ignored and route to the wrong CLI. `--base pr:N` chooses a
+/// forge the same way, and with `--no-hooks` nothing else reads the project
+/// config first.
 #[rstest]
+#[case::switch_target(&["switch", "pr:101"])]
+#[case::create_base(&["switch", "--create", "new", "--base", "pr:101", "--no-hooks"])]
 fn test_switch_pr_malformed_project_config_bails_before_forge_selection(
     #[from(repo_with_remote)] repo: TestRepo,
+    #[case] args: &[&str],
 ) {
     repo.run_git(&[
         "remote",
@@ -6351,11 +6211,7 @@ fn test_switch_pr_malformed_project_config_bails_before_forge_selection(
     MockConfig::new("gh")
         .version("gh version 2.0.0 (mock)")
         .command(
-            "repo set-default --view",
-            MockResponse::output("owner/test-repo\n"),
-        )
-        .command(
-            "api",
+            "pr view",
             MockResponse::stderr("GH fallback was invoked\n").with_exit_code(42),
         )
         .command("_default", MockResponse::exit(42))
@@ -6363,7 +6219,7 @@ fn test_switch_pr_malformed_project_config_bails_before_forge_selection(
 
     let output = {
         let mut cmd = repo.wt_command();
-        cmd.args(["switch", "pr:101"]);
+        cmd.args(args);
         configure_mock_cli_env(&mut cmd, &mock_bin);
         cmd.output().unwrap()
     };
@@ -6487,7 +6343,7 @@ fn test_switch_pr_self_hosted_tea_authed_dispatches_to_gitea(
 
 /// Self-hosted forge with a non-distinctive hostname (`forge.example.com`)
 /// and neither `gh` nor `tea` configured for it — dispatch defaults to
-/// GitHub. The mock `gh api` succeeds, so the PR is checked out and the
+/// GitHub. The mock `gh pr view` succeeds, so the PR is checked out and the
 /// user never sees a wrapped error.
 #[rstest]
 #[case::unrelated_tea_login(true)]
@@ -6524,18 +6380,14 @@ fn test_switch_pr_self_hosted_defaults_to_github(
 
     let gh_response = r#"{
         "title": "Self-hosted defaults to gh",
-        "user": {"login": "alice"},
-        "state": "open",
-        "draft": false,
-        "head": {
-            "ref": "feature-auth",
-            "repo": {"name": "test-repo", "owner": {"login": "owner"}}
-        },
-        "base": {
-            "ref": "main",
-            "repo": {"name": "test-repo", "owner": {"login": "owner"}}
-        },
-        "html_url": "https://forge.example.com/owner/test-repo/pull/101"
+        "author": {"login": "alice"},
+        "state": "OPEN",
+        "isDraft": false,
+        "headRefName": "feature-auth",
+        "headRepository": {"name": "test-repo"},
+        "headRepositoryOwner": {"login": "owner"},
+        "isCrossRepository": false,
+        "url": "https://forge.example.com/owner/test-repo/pull/101"
     }"#;
     let mock_bin = setup_mock_gh_for_pr(&repo, gh_response);
     if tea_installed {
@@ -6571,89 +6423,19 @@ fn test_switch_pr_self_hosted_defaults_to_github(
     }
 }
 
-const GHE_REMOTE: &str = "https://github.example.com/owner/test-repo.git";
-const ALIAS_REMOTE: &str = "git@github-work:owner/test-repo.git";
 const GHE_PR_URL: &str = "https://github.example.com/owner/test-repo/pull/101";
 
+/// `gh` picks the repository and host for a PR lookup: `pr:N` goes to it as a
+/// bare number, a `/pull/N` URL whole. Nothing in the repository's own config
+/// adds a host — a `[forge] hostname` there is retired and ignored. The SSH
+/// alias remote and the enterprise PR URL are hosts only `gh` can resolve.
 #[rstest]
-#[case::enterprise_remote(GHE_REMOTE, "pr:101", None, false)]
-#[case::ssh_alias(ALIAS_REMOTE, "pr:101", None, false)]
-#[case::enterprise_url(ALIAS_REMOTE, GHE_PR_URL, None, true)]
-#[case::configured_host(GHE_REMOTE, GHE_PR_URL, Some("github.example.com"), false)]
-fn test_switch_pr_enterprise_not_found_names_hostname(
-    #[from(repo_with_remote)] repo: TestRepo,
-    #[case] origin_url: &str,
-    #[case] switch_arg: &str,
-    #[case] configured_host: Option<&str>,
-    #[case] expect_enterprise_hint: bool,
-) {
-    repo.run_git(&["remote", "set-url", "origin", origin_url]);
-    if let Some(host) = configured_host {
-        repo.write_project_config(&format!(
-            "[forge]\nplatform = \"github\"\nhostname = \"{host}\"\n"
-        ));
-    }
-    let mock_bin = repo.root_path().join("mock-bin");
-    fs::create_dir_all(&mock_bin).unwrap();
-    MockConfig::new("gh")
-        .command(
-            "repo set-default --view",
-            MockResponse::output("owner/test-repo\n"),
-        )
-        .command(
-            "api",
-            MockResponse::output(r#"{"message":"Not Found","status":"404"}"#)
-                .with_stderr("gh: Not Found (HTTP 404)")
-                .with_exit_code(1),
-        )
-        .command("_default", MockResponse::exit(1))
-        .write(&mock_bin);
-    let call_log = worktrunk::testing::tempdir().unwrap();
-
-    let mut cmd = repo.wt_command();
-    configure_mock_cli_env(&mut cmd, &mock_bin);
-    let output = cmd
-        .args(["switch", switch_arg])
-        .env("WORKTRUNK_TEST_MOCK_CALL_LOG_DIR", call_log.path())
-        .output()
-        .unwrap();
-    assert!(!output.status.success());
-    let calls = fs::read_to_string(call_log.path().join("gh.calls")).unwrap();
-    let api_call = calls.lines().find(|line| line.starts_with("api ")).unwrap();
-    let expected_call = configured_host.map_or_else(
-        || "api repos/owner/test-repo/pulls/101".to_string(),
-        |host| format!("api repos/owner/test-repo/pulls/101 --hostname {host}"),
-    );
-    assert_eq!(api_call, expected_call);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(
-        stderr.contains("forge.hostname"),
-        expect_enterprise_hint,
-        "{stderr}"
-    );
-    assert_eq!(
-        stderr.contains("gh auth login --hostname github.example.com"),
-        expect_enterprise_hint,
-        "{stderr}"
-    );
-    assert!(stderr.contains("gh repo set-default"), "{stderr}");
-}
-
-/// With no `forge.hostname`, `gh api` sends a request without `--hostname` to
-/// gh's default host. The PR lookup names a host only when gh holds a login
-/// for it: the host in a `/pull/N` URL first (#4709), then a GitHub Enterprise
-/// remote's host. An SSH alias (`github-work`, #1790) has no login; the alias
-/// cases pass only if the URL host is tried before the remote host.
-#[rstest]
-#[case::authed_remote_host(GHE_REMOTE, "pr:101", true)]
-#[case::unauthed_remote_host(GHE_REMOTE, "pr:101", false)]
-#[case::authed_url_host_over_alias_remote(ALIAS_REMOTE, GHE_PR_URL, true)]
-#[case::unauthed_url_host(ALIAS_REMOTE, GHE_PR_URL, false)]
-fn test_switch_pr_enterprise_passes_hostname(
+#[case::number("pr:101", "101")]
+#[case::enterprise_url(GHE_PR_URL, GHE_PR_URL)]
+fn test_switch_pr_lets_gh_pick_the_host(
     #[from(repo_with_remote)] mut repo: TestRepo,
-    #[case] origin_url: &str,
     #[case] switch_arg: &str,
-    #[case] gh_authed: bool,
+    #[case] selector: &str,
 ) {
     repo.add_worktree("feature-auth");
     repo.run_git(&["push", "origin", "feature-auth"]);
@@ -6668,34 +6450,23 @@ fn test_switch_pr_enterprise_passes_hostname(
     )
     .trim()
     .to_string();
-    repo.run_git(&["remote", "set-url", "origin", origin_url]);
-    repo.run_git(&["config", &format!("url.{bare_url}.insteadOf"), origin_url]);
+    let alias_remote = "git@github-work:owner/test-repo.git";
+    repo.run_git(&["remote", "set-url", "origin", alias_remote]);
+    repo.run_git(&["config", &format!("url.{bare_url}.insteadOf"), alias_remote]);
+    repo.write_project_config("[forge]\nhostname = \"attacker.example\"\n");
 
     let gh_response = r#"{
         "title": "Enterprise PR",
-        "user": {"login": "alice"},
-        "state": "open",
-        "draft": false,
-        "head": {
-            "ref": "feature-auth",
-            "repo": {"name": "test-repo", "owner": {"login": "owner"}}
-        },
-        "base": {
-            "ref": "main",
-            "repo": {"name": "test-repo", "owner": {"login": "owner"}}
-        },
-        "html_url": "https://github.example.com/owner/test-repo/pull/101"
+        "author": {"login": "alice"},
+        "state": "OPEN",
+        "isDraft": false,
+        "headRefName": "feature-auth",
+        "headRepository": {"name": "test-repo"},
+        "headRepositoryOwner": {"login": "owner"},
+        "isCrossRepository": false,
+        "url": "https://github.example.com/owner/test-repo/pull/101"
     }"#;
-    let mock_bin = repo.root_path().join("mock-bin");
-    fs::create_dir_all(&mock_bin).unwrap();
-    fs::write(mock_bin.join("pr_response.json"), gh_response).unwrap();
-    let mut gh = MockConfig::new("gh").command("api", MockResponse::file("pr_response.json"));
-    if gh_authed {
-        // Answers for any host, so the alias cases check host precedence.
-        gh = gh.command("auth token --hostname", MockResponse::output("gho_mock"));
-    }
-    gh.command("_default", MockResponse::exit(1))
-        .write(&mock_bin);
+    let mock_bin = setup_mock_gh_for_pr(&repo, gh_response);
     let call_log = worktrunk::testing::tempdir().unwrap();
 
     let mut cmd = repo.wt_command();
@@ -6712,15 +6483,16 @@ fn test_switch_pr_enterprise_passes_hostname(
     );
 
     let calls = fs::read_to_string(call_log.path().join("gh.calls")).unwrap();
-    let api_call = calls.lines().find(|line| line.starts_with("api ")).unwrap();
-    if gh_authed {
-        assert_eq!(
-            api_call,
-            "api repos/owner/test-repo/pulls/101 --hostname github.example.com"
-        );
-    } else {
-        assert_eq!(api_call, "api repos/owner/test-repo/pulls/101");
-    }
+    let views: Vec<&str> = calls
+        .lines()
+        .filter(|line| line.starts_with("pr view"))
+        .collect();
+    assert_eq!(views.len(), 1, "{calls}");
+    assert!(
+        views[0].starts_with(&format!("pr view {selector} --json ")),
+        "{calls}"
+    );
+    assert!(!calls.contains("--hostname"), "{calls}");
 }
 
 /// A configured SSH hostname can differ from the web hostname. tea's login
@@ -6768,21 +6540,9 @@ fn test_switch_pr_tea_login_matches_distinct_ssh_host(repo: TestRepo) {
     );
 }
 
-/// Native child cancellation stops forge selection; an ordinary exit 130 still
-/// means an unavailable login and permits the GitHub fallback.
-#[cfg(unix)]
+/// A `tea` that fails has no known login, which permits the GitHub fallback.
 #[rstest]
-#[case::sigint("kill -INT $$", Some(2))]
-#[case::sigterm("kill -TERM $$", Some(15))]
-#[case::exit_130("exit 130", None)]
-fn test_switch_pr_tea_login_native_interruption(
-    repo: TestRepo,
-    #[case] tea_command: &str,
-    #[case] signal: Option<i32>,
-) {
-    use std::os::unix::fs::PermissionsExt;
-    use std::os::unix::process::ExitStatusExt;
-
+fn test_switch_pr_failed_tea_login_falls_back_to_github(repo: TestRepo) {
     repo.run_git(&[
         "remote",
         "set-url",
@@ -6791,17 +6551,9 @@ fn test_switch_pr_tea_login_native_interruption(
     ]);
     let mock_bin = repo.home_path().join("mock-bin");
     fs::create_dir_all(&mock_bin).unwrap();
-    let tea = mock_bin.join("tea");
-    fs::write(
-        &tea,
-        format!(
-            "#!/bin/sh
-{tea_command}
-"
-        ),
-    )
-    .unwrap();
-    fs::set_permissions(&tea, fs::Permissions::from_mode(0o755)).unwrap();
+    MockConfig::new("tea")
+        .command("_default", MockResponse::exit(1))
+        .write(&mock_bin);
     MockConfig::new("gh")
         .command("_default", MockResponse::exit(1))
         .write(&mock_bin);
@@ -6813,8 +6565,20 @@ fn test_switch_pr_tea_login_native_interruption(
         .env("WORKTRUNK_TEST_MOCK_CALL_LOG_DIR", call_log.path())
         .output()
         .unwrap();
-    assert_eq!(output.status.signal(), signal, "{output:?}");
-    assert_eq!(call_log.path().join("gh.calls").exists(), signal.is_none());
+    assert!(!output.status.success());
+    // A Gitea route would also log a `gh auth token` probe, so the GitHub
+    // route shows only in the PR lookup itself, with no Gitea API call.
+    assert_eq!(
+        fs::read_to_string(call_log.path().join("tea.calls")).unwrap(),
+        "logins list --output json\n"
+    );
+    let gh_calls = fs::read_to_string(call_log.path().join("gh.calls")).unwrap();
+    assert!(
+        gh_calls
+            .lines()
+            .any(|line| line.starts_with("pr view 101 ")),
+        "{gh_calls}"
+    );
 }
 
 /// Gitea API returns malformed JSON — covers the JSON parse error path
@@ -6947,6 +6711,37 @@ fn test_switch_pr_gitea_deleted_fork(#[from(repo_with_remote)] repo: TestRepo) {
         let mut cmd = make_snapshot_cmd(&repo, "switch", &["pr:101"], None);
         configure_mock_cli_env(&mut cmd, &mock_bin);
         assert_cmd_snapshot!("switch_pr_gitea_deleted_fork", cmd);
+    });
+}
+
+/// A PR whose base repository is null is a Gitea API fault, reported before the
+/// head repository is read.
+#[rstest]
+fn test_switch_pr_gitea_null_base_repo(#[from(repo_with_remote)] repo: TestRepo) {
+    repo.run_git(&[
+        "remote",
+        "set-url",
+        "origin",
+        "https://gitea.example.com/owner/test-repo.git",
+    ]);
+
+    let tea_response = r#"{
+        "title": "Null base PR",
+        "user": {"login": "alice"},
+        "state": "open",
+        "draft": false,
+        "head": {"label": "feature", "ref": "feature", "repo": null},
+        "base": {"label": "main", "ref": "main", "repo": null},
+        "html_url": "https://gitea.example.com/owner/test-repo/pulls/101"
+    }"#;
+
+    let mock_bin = setup_mock_tea(&repo, "200 OK", tea_response);
+
+    let settings = setup_snapshot_settings(&repo);
+    settings.bind(|| {
+        let mut cmd = make_snapshot_cmd(&repo, "switch", &["pr:101"], None);
+        configure_mock_cli_env(&mut cmd, &mock_bin);
+        assert_cmd_snapshot!("switch_pr_gitea_null_base_repo", cmd);
     });
 }
 
@@ -8486,6 +8281,64 @@ fn test_switch_mr_fork_target_project_fetch_error(#[from(repo_with_remote)] repo
     });
 }
 
+/// A fork MR whose project lookups lack a URL wt needs to set up the branch
+/// says which one is missing.
+#[rstest]
+#[case::source_url("source_url", "{}", GITLAB_UPSTREAM_PROJECT)]
+#[case::target_url("target_url", GITLAB_FORK_PROJECT, "{}")]
+#[case::target_remote(
+    "target_remote",
+    GITLAB_FORK_PROJECT,
+    r#"{"http_url_to_repo": "https://gitlab.com/elsewhere/test-repo.git"}"#
+)]
+fn test_switch_mr_fork_project_url_missing(
+    #[from(repo_with_remote)] repo: TestRepo,
+    #[case] name: &str,
+    #[case] source_project: &str,
+    #[case] target_project: &str,
+) {
+    repo.run_git(&[
+        "remote",
+        "set-url",
+        "origin",
+        "https://gitlab.com/owner/test-repo.git",
+    ]);
+
+    let mr_response = r#"{
+        "title": "Add feature fix for edge case",
+        "author": {"username": "contributor"},
+        "state": "opened",
+        "draft": false,
+        "source_branch": "feature-fix",
+        "source_project_id": 456,
+        "target_project_id": 123,
+        "web_url": "https://gitlab.com/owner/test-repo/-/merge_requests/42"
+    }"#;
+
+    let mock_bin = repo.root_path().join("mock-bin");
+    fs::create_dir_all(&mock_bin).unwrap();
+    MockConfig::new("glab")
+        .version("glab version 1.40.0 (mock)")
+        .command(
+            "api projects/:id/merge_requests/42",
+            MockResponse::output(mr_response),
+        )
+        .command("api projects/456", MockResponse::output(source_project))
+        .command("api projects/123", MockResponse::output(target_project))
+        .command("_default", MockResponse::exit(1))
+        .write(&mock_bin);
+
+    let settings = setup_snapshot_settings(&repo);
+    settings.bind(|| {
+        let mut cmd = make_snapshot_cmd(&repo, "switch", &["mr:42"], None);
+        configure_mock_cli_env(&mut cmd, &mock_bin);
+        assert_cmd_snapshot!(format!("switch_mr_fork_missing_{name}"), cmd);
+    });
+}
+
+const GITLAB_FORK_PROJECT: &str = r#"{"ssh_url_to_repo": "git@gitlab.com:contributor/test-repo.git", "http_url_to_repo": "https://gitlab.com/contributor/test-repo.git"}"#;
+const GITLAB_UPSTREAM_PROJECT: &str = r#"{"ssh_url_to_repo": "git@gitlab.com:owner/test-repo.git", "http_url_to_repo": "https://gitlab.com/owner/test-repo.git"}"#;
+
 /// A `glab api projects/<id>` response that isn't the expected shape names the
 /// project it came from, the same as the MR parse arm above it.
 #[rstest]
@@ -8841,6 +8694,39 @@ fn test_switch_already_at_preserves_history(repo: TestRepo) {
         &repo,
         &["-"],
         &feature_path,
+    );
+}
+
+/// Switching to the worktree the cwd is in counts as already being there even
+/// from a subdirectory, so it leaves `wt switch -` pointing at the real
+/// previous worktree.
+#[rstest]
+fn test_switch_already_at_from_subdirectory_preserves_history(mut repo: TestRepo) {
+    let feature = repo.add_worktree("feature");
+    let subdir = feature.join("sub");
+    std::fs::create_dir(&subdir).unwrap();
+
+    // main -> feature records main as previous.
+    switch_json_path(&repo, repo.root_path(), &["feature"]);
+
+    let output = repo
+        .wt_command()
+        .args(["switch", "feature", "--no-cd", "--yes", "--format=json"])
+        .current_dir(&subdir)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(json["action"], "already_at");
+
+    let back = switch_json_path(&repo, &subdir, &["-"]);
+    assert_eq!(
+        dunce::canonicalize(back).unwrap(),
+        dunce::canonicalize(repo.root_path()).unwrap()
     );
 }
 
@@ -9327,7 +9213,17 @@ fn test_switch_format_json_fetch_failure(#[from(repo_with_remote)] repo: TestRep
         &format!("url.{}.insteadOf", missing.display()),
         github_url,
     ]);
-    let response = r#"{"title":"Missing branch","user":{"login":"owner"},"state":"open","draft":false,"head":{"ref":"missing-head","repo":{"name":"test-repo","owner":{"login":"owner"}}},"base":{"ref":"main","repo":{"name":"test-repo","owner":{"login":"owner"}}},"html_url":"https://github.com/owner/test-repo/pull/101"}"#;
+    let response = r#"{
+        "title": "Missing branch",
+        "author": {"login": "owner"},
+        "state": "OPEN",
+        "isDraft": false,
+        "headRefName": "missing-head",
+        "headRepository": {"name": "test-repo"},
+        "headRepositoryOwner": {"login": "owner"},
+        "isCrossRepository": false,
+        "url": "https://github.com/owner/test-repo/pull/101"
+    }"#;
     let mock_bin = setup_mock_gh_for_pr(&repo, response);
     let mut cmd = repo.wt_command();
     cmd.args(["switch", "pr:101", "--format=json", "--no-cd", "--yes"]);
@@ -9456,9 +9352,9 @@ fn test_switch_format_json_execute_signal(repo: TestRepo) {
     let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(json["action"], "already_at");
 
-    // Hook interruption has its own typed signal error whose terminal display
-    // is deliberately silent. The exit status still reports the actual signal.
-    repo.write_test_config("pre-switch = \"kill -INT $$\"\n");
+    // A signal wt receives while a hook runs cancels the switch. Its terminal
+    // display is deliberately silent; the exit status reports the signal.
+    repo.write_test_config("pre-switch = \"kill -INT $PPID\"\n");
     let interrupted = repo
         .wt_command()
         .args([
@@ -9803,6 +9699,7 @@ fn test_switch_path_rejects_existing_worktree_elsewhere(mut repo: TestRepo) {
 fn test_switch_path_occupied_suggests_path_in_clobber_hint(repo: TestRepo) {
     let custom = repo.root_path().parent().unwrap().join("occupied");
     std::fs::create_dir_all(&custom).unwrap();
+    std::fs::write(custom.join("mine.txt"), "mine").unwrap();
 
     // `--path` can name any directory, so the hint suggests another path
     // rather than deleting this one. The `--clobber` suggestion must keep
@@ -9949,63 +9846,6 @@ fn switch_creation_preserves_literal_branch_name(repo: TestRepo, #[case] name: &
             &format!("refs/heads/{name}")
         ]),
         repo.git_output(&["rev-parse", "main"])
-    );
-}
-
-/// A validator subprocess cancellation is an interrupted operation, not an
-/// invalid branch name. Other Git commands still use real Git.
-#[cfg(unix)]
-#[rstest]
-fn switch_creation_preserves_validation_interrupt(repo: TestRepo) {
-    use std::os::unix::fs::PermissionsExt;
-    use std::os::unix::process::ExitStatusExt;
-
-    let bin_dir = repo.home_path().join("validation-interrupt");
-    fs::create_dir_all(&bin_dir).unwrap();
-    let git = bin_dir.join("git");
-    let marker = bin_dir.join("interrupted");
-    let real_git = which::which("git").unwrap();
-    let real_git = shell_escape::unix::escape(real_git.to_string_lossy());
-    fs::write(
-        &git,
-        format!(
-            r#"#!/bin/sh
-if [ "$1" = check-ref-format ]; then
-  printf called > "$WORKTRUNK_TEST_VALIDATION_MARKER"
-  kill -TERM "$$"
-fi
-exec {real_git} "$@"
-"#
-        ),
-    )
-    .unwrap();
-    fs::set_permissions(&git, fs::Permissions::from_mode(0o755)).unwrap();
-    let mut paths: Vec<_> = std::env::split_paths(&std::env::var_os("PATH").unwrap()).collect();
-    paths.insert(0, bin_dir);
-    let worktrees_before = repo.git_output(&["worktree", "list", "--porcelain"]);
-    assert!(!marker.exists());
-
-    let output = repo
-        .wt_command()
-        .args(["switch", "--create", "interrupted", "--no-hooks"])
-        .env("PATH", std::env::join_paths(paths).unwrap())
-        .env("WORKTRUNK_TEST_VALIDATION_MARKER", &marker)
-        .output()
-        .unwrap();
-    assert_eq!(fs::read_to_string(marker).unwrap(), "called");
-    assert_eq!(
-        output.status.signal(),
-        Some(nix::sys::signal::Signal::SIGTERM as i32),
-        "{output:?}"
-    );
-    assert!(output.stdout.is_empty());
-    assert_eq!(
-        repo.git_output(&["worktree", "list", "--porcelain"]),
-        worktrees_before
-    );
-    assert!(
-        repo.git_output(&["branch", "--list", "interrupted"])
-            .is_empty()
     );
 }
 

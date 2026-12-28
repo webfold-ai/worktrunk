@@ -198,12 +198,12 @@ fi
 
 ### Dev server per worktree
 
-Each worktree runs its own dev server on a deterministic port. The `hash_port` filter generates a stable port (10000-19999) from the branch name:
+The `hash_port` filter maps the branch name to a stable port (10000–19999). In a detached worktree, the hook hashes the full worktree path.
 
 ```toml
 # .config/wt.toml
 [post-start]
-server = "wt step tether -- npm run dev -- --port {{ branch | hash_port }}"
+server = "wt step tether -- npm run dev -- --port {{ branch | default(worktree_path) | hash_port }}"
 
 [list]
 url = "http://localhost:{{ branch | hash_port }}"
@@ -211,7 +211,7 @@ url = "http://localhost:{{ branch | hash_port }}"
 
 [`wt step tether`](https://worktrunk.dev/step/#wt-step-tether) runs the server in its own process group and tears the whole group down when the worktree is removed, so no `pre-remove` hook is needed. See the [`wt step tether`](https://worktrunk.dev/step/#wt-step-tether) docs for the full rationale and platform behavior.
 
-The URL column in `wt list` shows each worktree's dev server:
+The URL column in `wt list` shows the dev server for worktrees on a branch.
 
 ```console
 $ wt list
@@ -234,9 +234,9 @@ Each worktree can have its own isolated database. A pipeline sets up names and p
 # .config/wt.toml
 [[post-start]]
 set-vars = """
-wt config state vars set container='{{ repo }}-{{ branch | sanitize }}-postgres' &&
-wt config state vars set port='{{ ('db-' ~ branch) | hash_port }}' &&
-wt config state vars set db-url='postgres://postgres:dev@localhost:{{ ('db-' ~ branch) | hash_port }}/{{ branch | sanitize_db }}'
+wt config state vars set container=postgres-{{ (repo ~ '-' ~ branch) | sanitize_db }} &&
+wt config state vars set port={{ ('db-' ~ branch) | hash_port }} &&
+wt config state vars set db-url=postgres://postgres:dev@localhost:{{ ('db-' ~ branch) | hash_port }}/{{ branch | sanitize_db }}
 """
 
 [[post-start]]
@@ -330,13 +330,17 @@ proxy = """
   curl -sf http://localhost:2019/config/apps/http/servers/wt || \
     curl -sfX PUT http://localhost:2019/config/apps/http/servers/wt -H 'Content-Type: application/json' \
       -d '{"listen":[":8080"],"automatic_https":{"disable":true},"routes":[]}'
-  curl -sf -X DELETE http://localhost:2019/id/wt:{{ repo }}:{{ branch | sanitize }} || true
+  curl -sf -X DELETE http://localhost:2019/id/wt:{{ (repo ~ '-' ~ branch) | sanitize_db }} || true
   curl -sfX PUT http://localhost:2019/config/apps/http/servers/wt/routes/0 -H 'Content-Type: application/json' \
-    -d '{"@id":"wt:{{ repo }}:{{ branch | sanitize }}","match":[{"host":["{{ branch | sanitize }}.{{ repo }}.localhost"]}],"handle":[{"handler":"reverse_proxy","upstreams":[{"dial":"127.0.0.1:{{ branch | hash_port }}"}]}]}'
+    -d {{ {
+      '@id': 'wt:' ~ ((repo ~ '-' ~ branch) | sanitize_db),
+      'match': [{'host': [(branch | sanitize) ~ '.' ~ repo ~ '.localhost']}],
+      'handle': [{'handler': 'reverse_proxy', 'upstreams': [{'dial': '127.0.0.1:' ~ (branch | hash_port)}]}]
+    } | tojson }}
 """
 
 [pre-remove]
-proxy = "curl -sf -X DELETE http://localhost:2019/id/wt:{{ repo }}:{{ branch | sanitize }} || true"
+proxy = "curl -sf -X DELETE http://localhost:2019/id/wt:{{ (repo ~ '-' ~ branch) | sanitize_db }} || true"
 
 [list]
 url = "http://{{ branch | sanitize }}.{{ repo }}.localhost:8080"
@@ -404,7 +408,7 @@ cmux = "cmux new-workspace --name {{ repo | sanitize }}/{{ branch | sanitize }} 
 [pre-switch]
 cmux = """
 WS=$(cmux --json list-workspaces 2>/dev/null \\
-  | jq -r --arg t '{{ repo | sanitize }}/{{ branch | sanitize }}' \\
+  | jq -r --arg t {{ (repo | sanitize) ~ '/' ~ (branch | sanitize) }} \\
       '.workspaces[] | select(.title == $t) | .ref' | head -1)
 [ -n "$WS" ] && cmux select-workspace --workspace "$WS" || true
 """
@@ -412,7 +416,7 @@ WS=$(cmux --json list-workspaces 2>/dev/null \\
 [pre-remove]
 cmux = """
 WS=$(cmux --json list-workspaces 2>/dev/null \\
-  | jq -r --arg t '{{ repo | sanitize }}/{{ branch | sanitize }}' \\
+  | jq -r --arg t {{ (repo | sanitize) ~ '/' ~ (branch | sanitize) }} \\
       '.workspaces[] | select(.title == $t) | .ref' | head -1)
 [ -n "$WS" ] && cmux close-workspace --workspace "$WS" || true
 """
@@ -526,15 +530,15 @@ Then `wt mc` opens an editor for the commit message while plain `wt merge` conti
 Follow background hook output:
 
 ```bash
-tail -f "$(wt config state logs --format=json | jq -r --arg branch "$(git branch --show-current)" '.hook_output[] | select([.branch, .source, .hook_type, .name] == [$branch, "user", "post-start", "server"]) | .path')"
+tail -f "$(wt config state logs --format=json | jq -r --arg branch "$(git branch --show-current)" '.hook_output[] | select([.branch, .source, .hook_type, .name] == [$branch, "project", "post-start", "server"]) | .path')"
 ```
 
-Each `hook_output` entry carries `branch`, `source` (`user`, `project`, or `internal`), `hook_type`, `name`, and `path` — adjust the `select` to pick a different hook or branch. Run `wt config state logs` to list all available logs.
+Each `hook_output` entry carries `branch`, `source` (`user`, `project`, or `internal`), `hook_type`, `name`, and `path` — adjust the `select` to pick a different hook or branch. The `server` hook above lives in `.config/wt.toml`, so its source is `project`; a hook from user config has source `user`. Run `wt config state logs` to list all available logs.
 
 Create a shell function for frequent use (`wtlog server`):
 
 ```bash
 wtlog() {
-  tail -f "$(wt config state logs --format=json | jq -r --arg branch "$(git branch --show-current)" --arg name "$1" '.hook_output[] | select([.branch, .source, .hook_type, .name] == [$branch, "user", "post-start", $name]) | .path')"
+  tail -f "$(wt config state logs --format=json | jq -r --arg branch "$(git branch --show-current)" --arg name "$1" '.hook_output[] | select([.branch, .source, .hook_type, .name] == [$branch, "project", "post-start", $name]) | .path')"
 }
 ```

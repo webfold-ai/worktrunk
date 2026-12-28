@@ -11,10 +11,10 @@ Project-specific guidance for tend workflows running on worktrunk (a Rust
 CLI for managing git worktrees). The bundled `run-tend`, `review`, and `triage`
 skills provide the workflow framework; this skill adds worktrunk conventions.
 
-## Filing issues in other repos
+## Filing issues and PRs in other repos
 
-Standing exceptions granted, each filing directly without asking permission
-here first:
+Standing exceptions granted, each filing an issue directly without asking
+permission here first:
 
 - agent-equipped targets (per **Filing issues** in the bundled
   `act-in-other-repos` skill)
@@ -22,8 +22,39 @@ here first:
   license notice (`references/feedback-digest.md`, "Projects that copy
   Worktrunk's code")
 
+`nix-community/home-manager` has a standing exception for issues and PRs alike:
+open the one that keeps its `worktrunk` module level with Worktrunk, from the
+bot's fork. Its users run released `wt`, so target the latest release
+(`gh release view --json tagName`), not `main`. Drift that only `main` has
+waits until it ships, unless the change also works with the released `wt`. Nix
+can't run in this sandbox, so say in the PR what went unbuilt.
+
 The default rule (open an issue here asking permission first) applies to every
-other target.
+other target and every other PR.
+
+## Winget manifest PRs
+
+`publish-winget` in `.github/workflows/release.yaml` opens each release's manifest PR on `microsoft/winget-pkgs` as the bot, from a branch of the `max-sixty/winget-pkgs` fork. When one of those bot-opened PRs fails validation (a `*-Error` or `Needs-Author-Feedback` label), fix the manifest and push the repair to the PR's branch on that fork without asking here first. Keep to the failing manifest. The manifests use CRLF line endings, so preserve them in the edit.
+
+`winget-releaser` (komac) fills each locale field from this repo where it can and otherwise copies the newest merged manifest's value. It derives `LicenseUrl` only from a root file whose name without extension is `license`, which `LICENSE-MIT` and `LICENSE-APACHE` are not, so that URL is copied forward. A bad copied value repeats every release until a corrected manifest merges upstream. When the cause is in this repo, fix it here too.
+
+## Checks a PR's CI poll skips
+
+Pass the three advisory `affected tests` legs as `--skip` on every
+`tend runtime poll-pr-checks` call for a PR:
+
+```bash
+--skip 'affected tests (linux, advisory)' \
+--skip 'affected tests (macos, advisory)' \
+--skip 'affected tests (windows, advisory)'
+```
+
+They run a subset of the required full `test (linux/macos/windows)` suite,
+with `continue-on-error`, to calibrate cargo-affected's selection, so they add
+nothing to a PR's verdict. The macOS leg often waits for a runner long after
+everything else has settled. A red leg you happen to see is still worth a
+look under **Non-required ≠ transient**, but don't hold a verdict, an
+approval, or a reply for one.
 
 ## Codecov Monitoring
 
@@ -52,8 +83,8 @@ Don't try to `cargo install` them in the sandbox — past attempts at
 source-compiling installs cascaded into bash-tool interrupts that blocked
 even `pwd` and `echo`. Instead, query Codecov directly, following
 `tests/AGENTS.md` → **Coverage Investigation** for the endpoints and their
-traps. The scratch paths there and below go to `${TMPDIR:-/tmp}` — write new
-ones the same way.
+traps. The scratch paths below go to `${TMPDIR:-/tmp}` — write new ones the
+same way.
 
 If the Codecov API markers aren't enough, download the `code-coverage-report`
 artifact from the PR head's `coverage` workflow run — it contains a
@@ -210,7 +241,7 @@ Reach for narrower asks only when the diagnostic is overkill:
 
 ### Don't ship fixes you can't verify
 
-When the bug or proposed fix turns on runtime state the bot can't observe from CI — plugin hooks firing inside an agent CLI (Claude Code, Codex, Gemini), shell-integration side effects, interactive prompt rendering, signal forwarding into a TTY — do **not** open a PR premised on the hypothesis. Signals to stop:
+When the bug or proposed fix turns on runtime state the bot can't observe from CI — plugin hooks firing inside an agent CLI (Claude Code, Codex, Antigravity), shell-integration side effects, interactive prompt rendering, signal forwarding into a TTY — do **not** open a PR premised on the hypothesis. Signals to stop:
 
 - The proposed transition fires inside a running agent session the bot can't drive from a test (`PostToolUse`, `Stop`, `Notification`, statusline redraws).
 - The "analysis" in the issue is an LLM-written trace pasted by the reporter, not a verified observation. Treat that as a starting hypothesis, not ground truth — a Claude-written explanation of why X is broken is no more trustworthy than the bot's own first guess.
@@ -324,9 +355,10 @@ Discovery shortcut: a recent green CI run on `main` flags cargo-install drift di
 ## Weekly Maintenance: Statusline Cache-Check
 
 Detect new in-process cache-miss duplicates introduced by recent changes by
-profiling a real `wt list statusline --format=claude-code` trace. The render
-runs on every Claude Code prompt redraw, so duplicate git subprocesses there
-compound into measurable fseventsd / IPC load.
+profiling a real `wt list statusline --format=claude-code` trace. Asynchronous
+statuslines such as Claude Code and tmux run the render repeatedly through a
+session, so duplicate git subprocesses there compound into measurable
+fseventsd / IPC load.
 
 ```bash
 # Run from any worktree of this repo. `jq -n` builds the stdin JSON so the
@@ -380,8 +412,10 @@ Worktrunk that fall behind it. Each week, check both tables below.
 For each change that needs action, search this repo's open issues for it, then
 file one issue or add to the one already open. Link the upstream entry or the
 downstream file, and say what should change and in which repository. A fix in
-another repository needs the maintainer's go-ahead under **Filing issues in
-other repos**, and the issue here asks for it. Don't open a PR speculatively.
+another repository needs the maintainer's go-ahead under **Filing issues and
+PRs in other repos**, and the issue here asks for it; don't open a PR
+speculatively. The home-manager module is the exception: its fix goes straight
+to an upstream PR under the conditions that section sets, with no issue here.
 If nothing changed, say so and move on. A source that errors or returns
 nothing leaves its row unchecked, so name it rather than report no change.
 
@@ -399,16 +433,17 @@ one's notes with `gh release view`.
 |-----|-----------------|---------------------|
 | Claude Code | `gh api repos/anthropics/claude-code/contents/CHANGELOG.md -H 'Accept: application/vnd.github.raw'`, plus `curl -sL https://code.claude.com/docs/en/statusline.md` for the statusline JSON schema | statusline stdin JSON, `WorktreeCreate`/`WorktreeRemove` hooks, plugin marketplace, `/wt-switch-create` |
 | Codex | `openai/codex` | plugin marketplace |
-| Gemini CLI | `google-gemini/gemini-cli` | native extension loading |
+| Antigravity | `curl -sL https://antigravity.google/docs/changelog.md` and `curl -sL https://antigravity.google/docs/hooks.md` | plugin layout (`plugins/worktrunk/.antigravity-plugin/plugin.json`, `hooks.json`), lifecycle hooks (`SessionEnd`, worktree hooks), `agy plugin install` |
 | OpenCode | `anomalyco/opencode` | plugins API in `~/.config/opencode/plugins/` |
 | Pi | `earendil-works/pi` | the extension events `dev/pi-extension.ts` uses, loaded from `~/.pi/agent/extensions/` |
 | oh-my-pi | `can1357/oh-my-pi` | the hook events `dev/omp-hook.ts` uses, loaded from `~/.omp/agent/hooks/pre/` by its extension runner |
+| Copilot CLI | `github/copilot-cli` | the hook events `dev/copilot-hooks.json` uses, installed as `hooks/worktrunk.json` under `$COPILOT_HOME` (default `~/.copilot`) |
 
 What to flag:
 
 - **New statusline JSON fields** — `src/commands/statusline.rs` parses `workspace.current_dir`, `model.display_name`, `context_window.used_percentage`, and `rate_limits.{five_hour,seven_day}.{used_percentage,resets_at}`. A newly added field (session cost, PR review state) may be worth surfacing in `wt list statusline`.
 - **Renamed or removed hook events** — `WorktreeCreate`/`WorktreeRemove` route agent worktree creation through `wt`; a renamed event silently disables isolation rather than erroring.
-- **Changed plugin install mechanisms** — `wt config plugins <app> install` and the Gemini extension manifest break if the marketplace, plugins directory, or hook API changes.
+- **Changed plugin install mechanisms** — `wt config plugins <app> install` breaks if the marketplace, plugins directory, or hook API changes.
 
 ### Projects that carry Worktrunk
 
@@ -419,6 +454,7 @@ What to flag:
 | home-manager | `modules/programs/worktrunk.nix` in `nix-community/home-manager` | the shell init lines, its own Claude Code hook for each event in `plugins/worktrunk/hooks/hooks.json`, the skills path inside the package |
 | nixpkgs | `pkgs/by-name/wo/worktrunk/package.nix` in `NixOS/nixpkgs` | the `skills/` directories it installs by name, the shell completions command |
 | aqua registry | `pkgs/max-sixty/worktrunk/registry.yaml` in `aquaproj/aqua-registry`, which `mise`'s `aqua:` backend also reads | the release asset names, and the cosign certificate identity each release's `packslip.sigstore.json` is verified against |
+| mise registry | `registry/worktrunk.toml` in `jdx/mise` | the backend order (`packslip:` first, then `aqua:` and `cargo:`), the `min_version` for `packslip:`, and the workflow file (`release.yaml`) that `packslip:` requires to have signed each release on a tag |
 
 Repology reports each distribution's version and whether it is outdated:
 

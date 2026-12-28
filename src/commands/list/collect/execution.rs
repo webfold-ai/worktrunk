@@ -211,7 +211,7 @@ pub(super) fn seed_skipped_task_defaults(item: &mut ListItem, kind: TaskKind) {
             if let Some(data) = item.worktree_data_mut() {
                 // `Some(None)` = "task did not run, fall back to the
                 // committed-HEAD merge-tree check" — matches the semantics
-                // of a clean working tree under `--full`.
+                // of a clean working tree.
                 data.has_working_tree_conflicts = Some(None);
             }
         }
@@ -357,7 +357,7 @@ pub fn work_items_for_worktree(
         needs_mtime: options.needs_mtime,
     };
 
-    let has_commits = item.head() != worktrunk::git::NULL_OID;
+    let has_commits = !worktrunk::git::is_null_oid(item.head());
 
     let mut items = Vec::with_capacity(15);
 

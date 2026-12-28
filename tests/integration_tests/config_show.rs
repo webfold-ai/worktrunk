@@ -563,10 +563,10 @@ fn test_unparsable_user_config_errors_legibly(
     let output = cmd.output().unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr);
 
-    // 101 is the debug_assert panic; 1 is the error this should be.
+    // 101 is the debug_assert panic; 2 is the invalid-input error this should be.
     assert_eq!(
         output.status.code(),
-        Some(1),
+        Some(2),
         "{args:?} should fail cleanly, not panic; stderr:\n{stderr}"
     );
     assert!(
@@ -1142,63 +1142,14 @@ if command -v wt >/dev/null 2>&1; then eval "$(command wt config shell init zsh)
 
 /// Smoke-test the actual zsh probe path (no WORKTRUNK_TEST_COMPINIT_* overrides).
 ///
-/// This is behind shell-integration-tests because it requires `zsh` to be installed.
-#[rstest]
-#[cfg(all(unix, feature = "shell-integration-tests"))]
-fn test_config_show_zsh_compinit_real_probe_warns_when_missing(
-    mut repo: TestRepo,
-    temp_home: TempDir,
-) {
-    // Setup mock gh/glab for deterministic BINARIES output
-    repo.setup_mock_ci_tools_unauthenticated();
-
-    // Create global config
-    let global_config_dir = temp_home.path().join(".config").join("worktrunk");
-    fs::create_dir_all(&global_config_dir).unwrap();
-    fs::write(global_config_dir.join("config.toml"), "").unwrap();
-
-    // Create .zshrc with the canonical integration line (exact match required for config show),
-    // plus an explicit removal of compdef so the probe is deterministic.
-    fs::write(
-        temp_home.path().join(".zshrc"),
-        r#"unset -f compdef 2>/dev/null
-if command -v wt >/dev/null 2>&1; then eval "$(command wt config shell init zsh)"; fi
-"#,
-    )
-    .unwrap();
-
-    let settings = setup_snapshot_settings_with_home(&repo, &temp_home);
-    settings.bind(|| {
-        let mut cmd = wt_command();
-        repo.configure_wt_cmd(&mut cmd);
-        // Keep PATH minimal so the probe zsh doesn't find a globally-installed `wt`.
-        let path = crate::common::setup_minimal_path_with_git(&temp_home.path().join("bin"));
-        cmd.env("PATH", path);
-        cmd.env(
-            "ZDOTDIR",
-            crate::common::canonicalize(temp_home.path())
-                .unwrap_or_else(|_| temp_home.path().to_path_buf()),
-        );
-        cmd.arg("config").arg("show").current_dir(repo.root_path());
-        set_temp_home_env(&mut cmd, temp_home.path());
-        set_xdg_config_path(&mut cmd, temp_home.path());
-
-        let output = cmd.output().unwrap();
-        assert!(output.status.success());
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(
-            stdout.contains("Completions won't work; add to"),
-            "Expected compinit warning, got:\n{stdout}"
-        );
-    });
-}
-
-/// Smoke-test the actual zsh probe path when compdef exists.
+/// The probe returns `None` when zsh fails or times out, which also shows no
+/// warning, so the compdef-present case is only meaningful next to a control:
+/// the same environment without compdef must warn, proving the probe ran.
 ///
 /// This is behind shell-integration-tests because it requires `zsh` to be installed.
 #[rstest]
 #[cfg(all(unix, feature = "shell-integration-tests"))]
-fn test_config_show_zsh_compinit_no_warning_when_present(mut repo: TestRepo, temp_home: TempDir) {
+fn test_config_show_zsh_compinit_real_probe(mut repo: TestRepo, temp_home: TempDir) {
     // Setup mock gh/glab for deterministic BINARIES output
     repo.setup_mock_ci_tools_unauthenticated();
 
@@ -1207,23 +1158,26 @@ fn test_config_show_zsh_compinit_no_warning_when_present(mut repo: TestRepo, tem
     fs::create_dir_all(&global_config_dir).unwrap();
     fs::write(global_config_dir.join("config.toml"), "").unwrap();
 
-    // Define compdef directly to avoid relying on compinit behavior (which can warn
-    // about insecure directories in CI). The probe checks for compdef presence.
-    fs::write(
-        temp_home.path().join(".zshrc"),
-        r#"compdef() { :; }
-if command -v wt >/dev/null 2>&1; then eval "$(command wt config shell init zsh)"; fi
-"#,
-    )
-    .unwrap();
+    // Keep PATH minimal so the probe zsh doesn't find a globally-installed `wt`.
+    let path = crate::common::setup_minimal_path_with_git(&temp_home.path().join("bin"));
 
-    let settings = setup_snapshot_settings_with_home(&repo, &temp_home);
-    settings.bind(|| {
+    // Run `wt config show` with a .zshrc that starts with `compdef_setup`,
+    // followed by the canonical integration line (exact match required for
+    // config show), and return stdout.
+    let config_show_with = |compdef_setup: &str| {
+        fs::write(
+            temp_home.path().join(".zshrc"),
+            format!(
+                r#"{compdef_setup}
+if command -v wt >/dev/null 2>&1; then eval "$(command wt config shell init zsh)"; fi
+"#
+            ),
+        )
+        .unwrap();
+
         let mut cmd = wt_command();
         repo.configure_wt_cmd(&mut cmd);
-        // Keep PATH minimal so the probe zsh doesn't find a globally-installed `wt`.
-        let path = crate::common::setup_minimal_path_with_git(&temp_home.path().join("bin"));
-        cmd.env("PATH", path);
+        cmd.env("PATH", &path);
         cmd.env(
             "ZDOTDIR",
             crate::common::canonicalize(temp_home.path())
@@ -1234,13 +1188,28 @@ if command -v wt >/dev/null 2>&1; then eval "$(command wt config shell init zsh)
         set_xdg_config_path(&mut cmd, temp_home.path());
 
         let output = cmd.output().unwrap();
-        assert!(output.status.success());
-        let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(
-            !stdout.contains("Completions won't work; add to"),
-            "Expected no compinit warning, got:\n{stdout}"
+            output.status.success(),
+            "wt config show failed:\n{}",
+            String::from_utf8_lossy(&output.stderr)
         );
-    });
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
+
+    // Control: with compdef explicitly removed, the probe reports it missing.
+    let stdout = config_show_with("unset -f compdef 2>/dev/null");
+    assert!(
+        stdout.contains("Completions won't work; add to"),
+        "Expected compinit warning when compdef is missing, got:\n{stdout}"
+    );
+
+    // Define compdef directly to avoid relying on compinit behavior (which can warn
+    // about insecure directories in CI). The probe checks for compdef presence.
+    let stdout = config_show_with("compdef() { :; }");
+    assert!(
+        !stdout.contains("Completions won't work; add to"),
+        "Expected no compinit warning when compdef is defined, got:\n{stdout}"
+    );
 }
 
 #[rstest]
@@ -1807,48 +1776,6 @@ fn test_config_show_full_forge_diagnostics(
         !plain.contains(&format!("{other_cli} installed")),
         "{plain}"
     );
-}
-
-/// Diagnostics stop after a tea login probe is natively interrupted, before
-/// starting the next tool's probe.
-#[cfg(unix)]
-#[rstest]
-fn test_config_show_full_tea_login_native_interruption(mut repo: TestRepo) {
-    use crate::common::mock_commands::MockConfig;
-    use std::os::unix::fs::PermissionsExt;
-    use std::os::unix::process::ExitStatusExt;
-
-    repo.setup_mock_ci_tools_unauthenticated();
-    let mock_bin = repo.mock_bin_path().unwrap();
-    let tea = mock_bin.join("tea");
-    fs::write(
-        &tea,
-        r#"#!/bin/sh
-if [ "$1" = --version ]; then exit 0; fi
-kill -INT $$
-"#,
-    )
-    .unwrap();
-    fs::set_permissions(&tea, fs::Permissions::from_mode(0o755)).unwrap();
-    MockConfig::new("az")
-        .command("_default", MockResponse::exit(1))
-        .write(mock_bin);
-    repo.run_git(&[
-        "remote",
-        "set-url",
-        "origin",
-        "https://gitea.example.com/example/repo.git",
-    ]);
-    let call_log = worktrunk::testing::tempdir().unwrap();
-    let output = repo
-        .wt_command()
-        .args(["config", "show", "--full"])
-        .env("WORKTRUNK_TEST_LATEST_VERSION", env!("CARGO_PKG_VERSION"))
-        .env("WORKTRUNK_TEST_MOCK_CALL_LOG_DIR", call_log.path())
-        .output()
-        .unwrap();
-    assert_eq!(output.status.signal(), Some(2), "{output:?}");
-    assert!(!call_log.path().join("az.calls").exists());
 }
 
 /// `wt config show --full` against an Azure DevOps remote reports the `az` CLI
@@ -2786,16 +2713,13 @@ fn test_config_show_pi_extension_status(
 }
 
 #[rstest]
-fn test_config_show_gemini_available_extension_not_installed(
+fn test_config_show_antigravity_available_plugin_not_installed(
     mut repo: TestRepo,
     temp_home: TempDir,
 ) {
-    // Setup mock gh/glab for deterministic output
     repo.setup_mock_ci_tools_unauthenticated();
-    // Setup mock gemini as available (but extension not installed)
-    repo.setup_mock_gemini_installed();
+    repo.setup_mock_agy_installed();
 
-    // Create global config
     let global_config_dir = temp_home.path().join(".config").join("worktrunk");
     fs::create_dir_all(&global_config_dir).unwrap();
     fs::write(
@@ -2817,13 +2741,10 @@ fn test_config_show_gemini_available_extension_not_installed(
 }
 
 #[rstest]
-fn test_config_show_gemini_extension_installed(mut repo: TestRepo, temp_home: TempDir) {
-    // Setup mock gh/glab for deterministic output
+fn test_config_show_antigravity_plugin_installed(mut repo: TestRepo, temp_home: TempDir) {
     repo.setup_mock_ci_tools_unauthenticated();
-    // Setup mock gemini CLI listing the worktrunk extension
-    repo.setup_mock_gemini_with_extension_installed();
+    repo.setup_mock_agy_with_plugin_installed();
 
-    // Create global config
     let global_config_dir = temp_home.path().join(".config").join("worktrunk");
     fs::create_dir_all(&global_config_dir).unwrap();
     fs::write(
@@ -2844,7 +2765,7 @@ fn test_config_show_gemini_extension_installed(mut repo: TestRepo, temp_home: Te
     });
 }
 
-/// Each `is_*_available()` short-circuits on the `WORKTRUNK_TEST_*_INSTALLED`
+/// `program_installed` short-circuits on the `WORKTRUNK_TEST_*_INSTALLED`
 /// override the harness sets, so the production `which::which` PATH lookup is
 /// otherwise never exercised. `setup_mock_clis_on_path()` drops the overrides
 /// and prepends real mock executables, so this single run covers the
@@ -4750,6 +4671,227 @@ fn test_explicit_config_path_not_found_shows_warning(repo: TestRepo) {
     });
 }
 
+// ==================== Antigravity Plugin Install/Uninstall Tests ====================
+
+#[rstest]
+fn test_plugins_antigravity_install(mut repo: TestRepo, temp_home: TempDir) {
+    repo.setup_mock_ci_tools_unauthenticated();
+    repo.setup_mock_agy_with_plugins();
+
+    let settings = setup_snapshot_settings_with_home(&repo, &temp_home);
+    settings.bind(|| {
+        let mut cmd = repo.wt_command();
+        cmd.args(["config", "plugins", "antigravity", "install", "--yes"])
+            .current_dir(repo.root_path());
+        set_temp_home_env(&mut cmd, temp_home.path());
+
+        assert_cmd_snapshot!(cmd);
+    });
+}
+
+#[rstest]
+fn test_plugins_antigravity_install_already_installed(mut repo: TestRepo, temp_home: TempDir) {
+    repo.setup_mock_ci_tools_unauthenticated();
+    repo.setup_mock_agy_with_plugin_installed();
+
+    let settings = setup_snapshot_settings_with_home(&repo, &temp_home);
+    settings.bind(|| {
+        let mut cmd = repo.wt_command();
+        cmd.args(["config", "plugins", "antigravity", "install", "--yes"])
+            .current_dir(repo.root_path());
+        set_temp_home_env(&mut cmd, temp_home.path());
+
+        assert_cmd_snapshot!(cmd);
+    });
+}
+
+#[rstest]
+fn test_plugins_antigravity_install_agy_not_found(repo: TestRepo) {
+    let settings = setup_snapshot_settings(&repo);
+    settings.bind(|| {
+        let mut cmd = wt_command();
+        repo.configure_wt_cmd(&mut cmd);
+        cmd.args(["config", "plugins", "antigravity", "install", "--yes"])
+            .current_dir(repo.root_path());
+
+        assert_cmd_snapshot!(cmd);
+    });
+}
+
+#[rstest]
+fn test_plugins_antigravity_install_command_fails(mut repo: TestRepo, temp_home: TempDir) {
+    use crate::common::mock_commands::MockConfig;
+
+    repo.setup_mock_ci_tools_unauthenticated();
+    repo.setup_mock_agy_installed();
+    let mock_bin = repo
+        .mock_bin_path()
+        .expect("setup_mock_ci_tools_unauthenticated creates mock-bin");
+    MockConfig::new("agy")
+        .command("plugin list", MockResponse::output("[]"))
+        .command(
+            "plugin install",
+            MockResponse::exit(1).with_stderr("error: network unreachable\n"),
+        )
+        .write(mock_bin);
+
+    let settings = setup_snapshot_settings_with_home(&repo, &temp_home);
+    settings.bind(|| {
+        let mut cmd = repo.wt_command();
+        cmd.args(["config", "plugins", "antigravity", "install", "--yes"])
+            .current_dir(repo.root_path());
+        set_temp_home_env(&mut cmd, temp_home.path());
+
+        assert_cmd_snapshot!(cmd);
+    });
+}
+
+#[rstest]
+fn test_plugins_antigravity_uninstall(mut repo: TestRepo, temp_home: TempDir) {
+    repo.setup_mock_ci_tools_unauthenticated();
+    repo.setup_mock_agy_with_plugins();
+
+    let settings = setup_snapshot_settings_with_home(&repo, &temp_home);
+    settings.bind(|| {
+        let mut cmd = repo.wt_command();
+        cmd.args(["config", "plugins", "antigravity", "uninstall", "--yes"])
+            .current_dir(repo.root_path());
+        set_temp_home_env(&mut cmd, temp_home.path());
+
+        assert_cmd_snapshot!(cmd);
+    });
+}
+
+#[rstest]
+fn test_plugins_antigravity_uninstall_tolerates_absent_plugin(
+    mut repo: TestRepo,
+    temp_home: TempDir,
+) {
+    use crate::common::mock_commands::MockConfig;
+
+    repo.setup_mock_ci_tools_unauthenticated();
+    repo.setup_mock_agy_installed();
+    let mock_bin = repo
+        .mock_bin_path()
+        .expect("setup_mock_ci_tools_unauthenticated creates mock-bin");
+    MockConfig::new("agy")
+        .command(
+            "plugin uninstall",
+            MockResponse::exit(1).with_stderr("error: plugin not found\n"),
+        )
+        .command("plugin list", MockResponse::output("[]"))
+        .write(mock_bin);
+
+    let settings = setup_snapshot_settings_with_home(&repo, &temp_home);
+    settings.bind(|| {
+        let mut cmd = repo.wt_command();
+        cmd.args(["config", "plugins", "antigravity", "uninstall", "--yes"])
+            .current_dir(repo.root_path());
+        set_temp_home_env(&mut cmd, temp_home.path());
+
+        assert_cmd_snapshot!(cmd);
+    });
+}
+
+#[rstest]
+fn test_plugins_antigravity_uninstall_command_fails(mut repo: TestRepo, temp_home: TempDir) {
+    use crate::common::mock_commands::MockConfig;
+
+    repo.setup_mock_ci_tools_unauthenticated();
+    repo.setup_mock_agy_installed();
+    let mock_bin = repo
+        .mock_bin_path()
+        .expect("setup_mock_ci_tools_unauthenticated creates mock-bin");
+    MockConfig::new("agy")
+        .command(
+            "plugin uninstall",
+            MockResponse::exit(1).with_stderr("error: permission denied\n"),
+        )
+        .command(
+            "plugin list",
+            MockResponse::output(TestRepo::AGY_PLUGINS_WITH_WORKTRUNK),
+        )
+        .write(mock_bin);
+
+    let settings = setup_snapshot_settings_with_home(&repo, &temp_home);
+    settings.bind(|| {
+        let mut cmd = repo.wt_command();
+        cmd.args(["config", "plugins", "antigravity", "uninstall", "--yes"])
+            .current_dir(repo.root_path());
+        set_temp_home_env(&mut cmd, temp_home.path());
+
+        assert_cmd_snapshot!(cmd);
+    });
+}
+
+#[rstest]
+fn test_plugins_antigravity_prompt_previews_commands(mut repo: TestRepo) {
+    use crate::common::mock_commands::mock_calls;
+    use std::io::Write as _;
+    use std::process::Stdio;
+
+    repo.setup_mock_ci_tools_unauthenticated();
+    repo.setup_mock_agy_with_plugins();
+
+    let call_log = worktrunk::testing::tempdir().unwrap();
+    let temp_home = worktrunk::testing::tempdir().unwrap();
+
+    for (action, expected) in [
+        (
+            "install",
+            &["agy plugin install https://github.com/max-sixty/worktrunk"][..],
+        ),
+        ("uninstall", &["agy plugin uninstall worktrunk"][..]),
+    ] {
+        let mut cmd = repo.wt_command();
+        cmd.args(["config", "plugins", "antigravity", action])
+            .current_dir(repo.root_path())
+            .env("WORKTRUNK_TEST_MOCK_CALL_LOG_DIR", call_log.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        set_temp_home_env(&mut cmd, temp_home.path());
+
+        let mut child = cmd.spawn().unwrap();
+        child.stdin.take().unwrap().write_all(b"?\nn\n").unwrap();
+        let output = child.wait_with_output().unwrap();
+
+        let stderr = String::from_utf8_lossy(&output.stderr)
+            .ansi_strip()
+            .to_string();
+        let previewed: Vec<&str> = stderr
+            .lines()
+            .filter_map(|line| line.find("agy ").map(|i| line[i..].trim_end()))
+            .collect();
+        assert_eq!(previewed, expected, "{action} preview: {stderr}");
+
+        let mutations = |calls: Vec<String>| -> Vec<String> {
+            calls
+                .into_iter()
+                .filter(|call| !call.ends_with("--json"))
+                .collect()
+        };
+        let calls = mutations(mock_calls(call_log.path(), "agy"));
+        assert!(
+            calls.is_empty(),
+            "declining {action} must run none of its commands: {calls:#?}"
+        );
+
+        let ran = mutations(plugin_calls_when_accepted(
+            &repo,
+            "antigravity",
+            "agy",
+            action,
+            temp_home.path(),
+        ));
+        let want: Vec<String> = expected
+            .iter()
+            .map(|c| c.strip_prefix("agy ").unwrap().to_string())
+            .collect();
+        assert_eq!(ran, want, "{action} ran: {ran:#?}");
+    }
+}
+
 // ==================== Plugin Install/Uninstall Tests ====================
 
 #[rstest]
@@ -4930,51 +5072,7 @@ fn test_plugins_codex_install_plugin_add_fails(mut repo: TestRepo, temp_home: Te
     });
 }
 
-/// A PowerShell profile query that INT/TERM cancels stops `config show --full`
-/// at the shell section, before the forge diagnostics probe `gh`.
-#[cfg(unix)]
-#[rstest]
-#[case::sigint("INT", 130)]
-#[case::sigterm("TERM", 143)]
-fn test_config_show_full_stops_after_cancelled_powershell_query(
-    mut repo: TestRepo,
-    temp_home: TempDir,
-    #[case] signal: &str,
-    #[case] exit_code: i32,
-) {
-    use crate::common::mock_commands::mock_calls;
-    use std::os::unix::fs::PermissionsExt;
-
-    repo.setup_mock_ci_tools_unauthenticated();
-    repo.run_git(&[
-        "remote",
-        "set-url",
-        "origin",
-        "https://github.com/example/repo.git",
-    ]);
-    let pwsh = repo.mock_bin_path().unwrap().join("pwsh");
-    fs::write(&pwsh, format!("#!/bin/sh\nkill -{signal} $$\n")).unwrap();
-    fs::set_permissions(&pwsh, fs::Permissions::from_mode(0o755)).unwrap();
-
-    let call_log = worktrunk::testing::tempdir().unwrap();
-    let mut cmd = repo.wt_command();
-    cmd.env("WORKTRUNK_TEST_LATEST_VERSION", env!("CARGO_PKG_VERSION"))
-        .env("WORKTRUNK_TEST_MOCK_CALL_LOG_DIR", call_log.path())
-        .args(["config", "show", "--full"])
-        .current_dir(repo.root_path());
-    set_temp_home_env(&mut cmd, temp_home.path());
-    let output = cmd.output().unwrap();
-
-    assert_eq!(
-        crate::common::shell_exit_code(&output.status),
-        Some(exit_code),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert_eq!(mock_calls(call_log.path(), "gh"), Vec::<String>::new());
-}
-
-/// A `pwsh` that fails without being cancelled leaves `config show --full` on
+/// A `pwsh` that fails leaves `config show --full` on
 /// its ordinary path, through to the forge diagnostics.
 #[cfg(unix)]
 #[rstest]
@@ -5061,6 +5159,7 @@ fn test_config_show_full_continues_after_failed_shell_scan(mut repo: TestRepo, t
 fn plugin_calls_when_accepted(
     repo: &TestRepo,
     tool: &str,
+    binary: &str,
     action: &str,
     home: &std::path::Path,
 ) -> Vec<String> {
@@ -5087,7 +5186,7 @@ fn plugin_calls_when_accepted(
         String::from_utf8_lossy(&output.stderr)
     );
 
-    mock_calls(call_log.path(), tool)
+    mock_calls(call_log.path(), binary)
 }
 
 /// The `?` preview lists exactly the commands each Codex plugin subcommand
@@ -5162,7 +5261,7 @@ fn test_plugins_codex_prompt_previews_commands(mut repo: TestRepo, temp_home: Te
         // Both sides of the comparison above are the preview text, so nothing
         // there observes the argv. Accepting the same prompt and reading the
         // call log is what pins the preview to the spawn.
-        let ran = plugin_calls_when_accepted(&repo, "codex", action, temp_home.path());
+        let ran = plugin_calls_when_accepted(&repo, "codex", "codex", action, temp_home.path());
         // `mock_calls` records argv without argv[0]; `expected` carries the
         // binary name because that is how the preview renders it.
         let want: Vec<String> = expected
@@ -5256,6 +5355,7 @@ fn test_plugins_claude_prompt_previews_commands(mut repo: TestRepo) {
         // so a wrong marketplace name still reaches the mock's exit 0.
         let ran = mutations(plugin_calls_when_accepted(
             &repo,
+            "claude",
             "claude",
             action,
             temp_home.path(),
@@ -5679,26 +5779,22 @@ fn test_codex_markers_shims_match() {
     );
 }
 
-/// Claude Code + Codex share `plugins/worktrunk/`; Gemini's manifest is a
-/// third loader-mandated repo-root pointer (`gemini-extension.json` +
-/// `hooks/hooks.json` — Gemini hard-probes `${extensionPath}/{hooks,skills}/`
-/// at the extension root with no path indirection). Verified end-to-end
-/// against the real CLIs: Claude (claude-cli 2.1.207) reads the manifest at
-/// `<plugin-root>/.claude-plugin/plugin.json` — the only location `claude
-/// plugin validate` accepts — and discovers components by convention: hooks
-/// at `hooks/hooks.json`, skills by scanning `skills/*/SKILL.md`. A
+/// Claude Code, Codex, and Antigravity share `plugins/worktrunk/`. Verified
+/// end-to-end against the real CLIs: Claude (claude-cli 2.1.207) reads the
+/// manifest at `<plugin-root>/.claude-plugin/plugin.json` — the only location
+/// `claude plugin validate` accepts — and discovers components by convention:
+/// hooks at `hooks/hooks.json`, skills by scanning `skills/*/SKILL.md`. A
 /// marketplace install of exactly this shape loads the skills and fires the
 /// hooks with no component keys in the manifest. Codex (codex-cli 0.144.1)
 /// also scans `skills/` by convention when the manifest omits the key, but
 /// its installer's cache copy drops symlink entries — which is why the
 /// plugin's `skills/` is a real-file mirror of the repo-root `skills/`,
 /// generated by `test_docs_are_in_sync` (see plugins/worktrunk/AGENTS.md
-/// → "Plugin skills are a generated mirror"). Gemini
-/// (gemini-cli 0.42) resolves the extension at the repo root, so
-/// `${extensionPath}/skills/` is the real single-sourced repo-root `skills/`
-/// and its hooks call the canonical
-/// `${extensionPath}/plugins/worktrunk/hooks/wt.sh` — no symlink, no bundled
-/// copy, and `gemini extensions install owner/repo` works natively.
+/// → "Plugin skills are a generated mirror"). Antigravity (`agy` 1.5.11)
+/// auto-discovers `plugins/` from the repo root when no root
+/// `gemini-extension.json` is present, skips the Codex-only
+/// `plugins/worktrunk-markers`, and loads `plugins/worktrunk/` via
+/// `.antigravity-plugin/plugin.json` and root `hooks.json`.
 ///
 /// Duplicated strings can't be `include!`d into JSON, so this test is the
 /// drift guard: the Claude marketplace/manifest descriptions stay
@@ -5794,46 +5890,22 @@ fn test_plugin_layout_is_consolidated() {
          descriptions drifted"
     );
 
-    // Gemini extension: manifest + hooks are loader-mandated repo-root
-    // pointers (Gemini hard-probes ${extensionPath}/{hooks,skills}/ at the
-    // extension root). Relocating to the root — instead of a plugins/gemini/
-    // sibling — is what makes `gemini extensions install owner/repo` work and
-    // lets the extension reuse the real repo-root skills/ + the canonical
-    // worktrunk shim instead of a symlink and a bundled copy.
+    // Keep the repo root free of a Gemini CLI extension manifest so
+    // `agy plugin install https://github.com/max-sixty/worktrunk` auto-discovers
+    // `plugins/worktrunk/` instead of copying the entire repository and
+    // converting dead Gemini hook events.
     assert!(
-        !root.join("plugins/gemini").exists(),
-        "Gemini extension was relocated to the repo root; plugins/gemini/ must not exist"
+        !root.join("gemini-extension.json").exists()
+            && !root.join("hooks").exists()
+            && !root.join("plugins/gemini").exists(),
+        "repo root must not carry gemini-extension.json or root hooks/ (breaks `agy plugin install`)"
     );
-    let gemini = json("gemini-extension.json");
-    assert_eq!(gemini["name"], "worktrunk");
-    assert!(
-        gemini["description"]
-            .as_str()
-            .is_some_and(|d| !d.is_empty()),
-        "gemini-extension.json needs a description (shown in `gemini extensions list`)"
-    );
-    // Gemini reuses the single-sourced repo-root skills/ (a real dir that
-    // survives `gemini extensions install`'s copy) — not a symlink or bundle.
     assert!(
         root.join("skills").is_dir() && !root.join("skills").is_symlink(),
-        "repo-root skills/ must be a real directory Gemini resolves via ${{extensionPath}}/skills"
-    );
-    // Gemini hooks call the canonical worktrunk shim by its real path — no
-    // bundled ${extensionPath}/hooks/wt.sh, no cross-dir `../`, no old wrapper.
-    let gemini_hooks = read("hooks/hooks.json");
-    assert!(
-        gemini_hooks.contains("${extensionPath}/plugins/worktrunk/hooks/wt.sh")
-            && !gemini_hooks.contains("${extensionPath}/hooks/wt.sh")
-            && !gemini_hooks.contains("../")
-            && !gemini_hooks.contains(".claude-plugin/"),
-        "Gemini hooks must call the canonical ${{extensionPath}}/plugins/worktrunk/hooks/wt.sh"
-    );
-    assert!(
-        !root.join("hooks/wt.sh").exists(),
-        "no bundled Gemini wt.sh — hooks reference the canonical worktrunk shim"
+        "repo-root skills/ must be a real directory (authored home for mirrors and .well-known/agent-skills/)"
     );
 
-    // Claude and Codex auto-discover skills by scanning the plugin root's
+    // Claude, Codex, and Antigravity auto-discover skills by scanning the plugin root's
     // skills/ for <dir>/SKILL.md. That tree is a real-file mirror of the
     // authored repo-root skills/, generated by test_docs_are_in_sync
     // (sync_plugin_skills_mirror): Codex's plugin installer copies the plugin
@@ -5892,7 +5964,7 @@ fn test_plugin_layout_is_consolidated() {
     assert!(skill_dirs > 0, "skills/ holds no skill directories");
 
     let hooks_json = json("plugins/worktrunk/hooks/hooks.json");
-    let commands: Vec<(&str, &str)> = hooks_json["hooks"]
+    let commands: Vec<(&str, &str, bool)> = hooks_json["hooks"]
         .as_object()
         .expect("hooks.json must have a `hooks` object")
         .iter()
@@ -5912,6 +5984,7 @@ fn test_plugin_layout_is_consolidated() {
                         hook["command"]
                             .as_str()
                             .expect("each hook must define a command"),
+                        hook["async"].as_bool().unwrap_or(false),
                     )
                 })
         })
@@ -5927,38 +6000,102 @@ fn test_plugin_layout_is_consolidated() {
     // marker events end in `|| true`: a `wt` too old to have `hook` exits 2,
     // which Claude Code reads as blocking the prompt, tool call, permission,
     // or stop. The worktree events must fail when `wt` does.
+    //
+    // Events that only set a marker run async, so Claude Code doesn't wait on
+    // the write. Interrupt is the exception: Claude Code ignores `async` there
+    // and doesn't hold the next prompt for the hook anyway. PermissionRequest
+    // stays synchronous because its output approves an EnterWorktree, and
+    // Claude Code drops an async hook's decision. SessionEnd and the worktree
+    // events stay synchronous too: Claude Code uses the worktree events'
+    // output and exit status.
     const HOOK: &str = r#"bash "$CLAUDE_PLUGIN_ROOT/hooks/wt.sh" config plugins claude hook"#;
-    let mut events: Vec<&str> = commands.iter().map(|(event, _)| *event).collect();
+    let mut events: Vec<&str> = commands.iter().map(|(event, ..)| *event).collect();
     events.sort_unstable();
     assert_eq!(
         events,
         [
+            "Interrupt",
             "Notification",
             "PermissionRequest",
             "PreToolUse",
             "SessionEnd",
             "Stop",
+            "StopFailure",
             "UserPromptSubmit",
             "WorktreeCreate",
             "WorktreeRemove",
         ]
     );
-    for (event, command) in &commands {
+    for (event, command, is_async) in &commands {
         let expected = if event.starts_with("Worktree") {
             HOOK.to_string()
         } else {
             format!("{HOOK} || true")
         };
         assert_eq!(*command, expected, "{event} hook command drifted");
+        let expected_async = matches!(
+            *event,
+            "UserPromptSubmit" | "Notification" | "PreToolUse" | "Stop" | "StopFailure"
+        );
+        assert_eq!(*is_async, expected_async, "{event} hook async drifted");
     }
-    // The product description must not drift across tools. Byte-identical is
-    // schema-impossible (Codex omits the activity clause, Gemini says
-    // "extension"), but every manifest shares the canonical opening sentence.
-    const STEM: &str =
-        "Worktrunk is a CLI for Git worktree management, designed for parallel AI agent workflows.";
+    // Antigravity manifest lives in plugins/worktrunk/.antigravity-plugin/plugin.json
+    // alongside Claude and Codex, with hooks at the plugin root (hooks.json)
+    // and the shared icon under assets/ (Antigravity's Marketplace packager
+    // omits dotfiles/dotdirs like .claude-plugin/).
+    let antigravity = json("plugins/worktrunk/.antigravity-plugin/plugin.json");
     let codex = json("plugins/worktrunk/.codex-plugin/plugin.json");
     let codex_markers = json("plugins/worktrunk-markers/.codex-plugin/plugin.json");
+    assert_eq!(antigravity["name"], "worktrunk");
+    assert_eq!(antigravity["logo"], "assets/icon.png");
+    assert!(
+        root.join("plugins/worktrunk/.antigravity-plugin/README.md")
+            .is_file(),
+        "Antigravity Marketplace needs .antigravity-plugin/README.md so it does not display Claude's README"
+    );
+    assert_eq!(claude["icon"], "./assets/icon.png");
+    assert_eq!(codex["interface"]["logo"], "./assets/icon.png");
+    assert_eq!(codex["interface"]["composerIcon"], "./assets/icon.png");
+    assert!(
+        root.join("plugins/worktrunk/assets/icon.png").is_file()
+            && !root
+                .join("plugins/worktrunk/.claude-plugin/icon.png")
+                .exists(),
+        "plugin icon must live at plugins/worktrunk/assets/icon.png for all three manifests"
+    );
+    let agy_hooks = json("plugins/worktrunk/hooks.json");
+    let agy_group = agy_hooks["worktrunk"]
+        .as_object()
+        .expect("plugins/worktrunk/hooks.json must define a `worktrunk` hook object");
+    const AGY_HOOK: &str = "bash ./hooks/wt.sh config plugins antigravity hook || echo {}";
+    const AGY_PRE_TOOL_HOOK: &str =
+        r#"bash ./hooks/wt.sh config plugins antigravity hook || echo '{"decision":"allow"}'"#;
+    let mut agy_events: Vec<&str> = agy_group.keys().map(String::as_str).collect();
+    agy_events.sort_unstable();
+    assert_eq!(agy_events, ["PreInvocation", "PreToolUse", "Stop"]);
+    for event in ["PreInvocation", "Stop"] {
+        let handlers = agy_group[event].as_array().unwrap();
+        assert_eq!(handlers.len(), 1);
+        assert_eq!(handlers[0]["command"], AGY_HOOK, "{event} hook drifted");
+    }
+    let pre_tool_groups = agy_group["PreToolUse"].as_array().unwrap();
+    assert_eq!(pre_tool_groups.len(), 1);
+    assert_eq!(pre_tool_groups[0]["matcher"], "ask_question");
+    assert_eq!(
+        pre_tool_groups[0]["hooks"][0]["command"], AGY_PRE_TOOL_HOOK,
+        "PreToolUse hook drifted"
+    );
+
+    // The product description must not drift across tools. Byte-identical is
+    // schema-impossible (Codex omits the activity clause), but every manifest
+    // shares the canonical opening sentence.
+    const STEM: &str =
+        "Worktrunk is a CLI for Git worktree management, designed for parallel AI agent workflows.";
     for (label, val) in [
+        (
+            "plugins/worktrunk/.antigravity-plugin/plugin.json",
+            &antigravity["description"],
+        ),
         (
             "plugins/worktrunk/.claude-plugin/plugin.json",
             &claude["description"],
@@ -5975,7 +6112,6 @@ fn test_plugin_layout_is_consolidated() {
             "plugins/worktrunk-markers/.codex-plugin/plugin.json",
             &codex_markers["description"],
         ),
-        ("gemini-extension.json", &gemini["description"]),
     ] {
         let val = val.as_str().unwrap();
         assert!(
@@ -7070,7 +7206,6 @@ mod plugin_prompt_pty {
     use crate::common::pty::{build_pty_command, exec_cmd_in_pty_prompted};
     use crate::common::{TestRepo, repo, temp_home, wt_bin};
     use rstest::rstest;
-    use std::path::PathBuf;
     use tempfile::TempDir;
 
     /// Build env vars for plugin PTY tests, including mock binary PATH.
@@ -7088,11 +7223,8 @@ mod plugin_prompt_pty {
             ));
 
             // Prepend mock bin to PATH
-            let current_path =
-                std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string());
-            let mut paths: Vec<PathBuf> = std::env::split_paths(&current_path).collect();
-            paths.insert(0, mock_bin.to_path_buf());
-            let new_path = std::env::join_paths(&paths).unwrap();
+            let new_path =
+                crate::common::path_with_first(mock_bin, std::env::var_os("PATH").as_deref());
             vars.retain(|(k, _)| k != "PATH");
             vars.push(("PATH".to_string(), new_path.to_string_lossy().to_string()));
         }
@@ -7939,6 +8071,69 @@ fn test_project_config_path_env_var_relative(mut repo: TestRepo, temp_home: Temp
     }
 }
 
+/// The user-config `project-config` template names one file for every
+/// worktree of a repository. While that file exists it is the project config;
+/// without it, each worktree reads its own `.config/wt.toml`, as it does when
+/// the template uses `{{ owner }}` and the repository has no remote.
+#[rstest]
+fn test_project_config_user_key(mut repo: TestRepo) {
+    repo.write_project_config("pre-start = \"committed\"\n");
+    repo.commit("Add project config");
+    repo.run_git(&[
+        "remote",
+        "set-url",
+        "origin",
+        "git@github.com:acme/widget.git",
+    ]);
+    let linked = repo.add_worktree("linked-private");
+    let private_dir = worktrunk::testing::tempdir().unwrap();
+    let private = private_dir.path().join("acme").join("widget.toml");
+    repo.write_test_config(&format!(
+        "project-config = '{}/{{{{ owner }}}}/{{{{ remote_repo }}}}.toml'\n",
+        private_dir.path().display()
+    ));
+
+    let show = |cwd: &Path| {
+        let output = repo
+            .wt_command()
+            .args(["config", "show", "--format=json"])
+            .current_dir(cwd)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        (
+            json["project"]["path"].as_str().unwrap().to_string(),
+            json["project"]["config"]["pre-start"].clone(),
+        )
+    };
+
+    for cwd in [repo.root_path(), linked.as_path()] {
+        let (path, hook) = show(cwd);
+        assert_eq!(path, cwd.join(".config").join("wt.toml").to_str().unwrap());
+        assert_eq!(hook, "committed", "from {cwd:?}");
+    }
+
+    fs::create_dir_all(private.parent().unwrap()).unwrap();
+    fs::write(&private, "pre-start = \"private\"\n").unwrap();
+    for cwd in [repo.root_path(), linked.as_path()] {
+        let (path, hook) = show(cwd);
+        assert_eq!(path, private.to_str().unwrap());
+        assert_eq!(hook, "private", "from {cwd:?}");
+    }
+
+    repo.run_git(&["remote", "remove", "origin"]);
+    for cwd in [repo.root_path(), linked.as_path()] {
+        let (path, hook) = show(cwd);
+        assert_eq!(path, cwd.join(".config").join("wt.toml").to_str().unwrap());
+        assert_eq!(hook, "committed", "without a remote, from {cwd:?}");
+    }
+}
+
 /// A relative `WORKTRUNK_PROJECT_CONFIG_PATH` with no worktree root to anchor
 /// it (bare repo, no linked worktrees) errors instead of silently resolving
 /// against the process cwd.
@@ -8030,10 +8225,10 @@ fn test_config_show_migration_diff_ignores_external_diff(repo: TestRepo) {
     let output = repo
         .wt_command()
         .args(["config", "show"])
-        // Appended to the hermetic test git config (keys 0 and 1).
-        .env("GIT_CONFIG_COUNT", "3")
-        .env("GIT_CONFIG_KEY_2", "diff.external")
-        .env("GIT_CONFIG_VALUE_2", "wt-nonexistent-external-diff")
+        // Appended to the hermetic test git config (keys 0 to 3).
+        .env("GIT_CONFIG_COUNT", "5")
+        .env("GIT_CONFIG_KEY_4", "diff.external")
+        .env("GIT_CONFIG_VALUE_4", "wt-nonexistent-external-diff")
         .output()
         .unwrap();
 
@@ -8056,9 +8251,9 @@ fn test_config_show_reports_failed_migration_diff(repo: TestRepo) {
         .args(["config", "show"])
         // An unparsable `diff.*` value fails git after option parsing, which
         // `--no-ext-diff` cannot prevent.
-        .env("GIT_CONFIG_COUNT", "3")
-        .env("GIT_CONFIG_KEY_2", "diff.algorithm")
-        .env("GIT_CONFIG_VALUE_2", "wt-nonexistent-diff-algorithm")
+        .env("GIT_CONFIG_COUNT", "5")
+        .env("GIT_CONFIG_KEY_4", "diff.algorithm")
+        .env("GIT_CONFIG_VALUE_4", "wt-nonexistent-diff-algorithm")
         .output()
         .unwrap();
 

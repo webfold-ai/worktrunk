@@ -15,14 +15,9 @@ fn wt_with_git_version(version: &str) -> (TempDir, Command) {
         .version(version)
         .write(mock_bin.path());
 
-    let mut paths = vec![mock_bin.path().to_path_buf()];
-    paths.extend(std::env::split_paths(
-        &std::env::var_os("PATH").unwrap_or_default(),
-    ));
-
     let mut cmd = wt_command();
-    cmd.env("PATH", std::env::join_paths(paths).unwrap())
-        .env("WORKTRUNK_TEST_MOCK_CONFIG_DIR", mock_bin.path());
+    crate::common::prepend_path(&mut cmd, mock_bin.path());
+    cmd.env("WORKTRUNK_TEST_MOCK_CONFIG_DIR", mock_bin.path());
     (mock_bin, cmd)
 }
 
@@ -374,6 +369,15 @@ fn integration_errors_render() {
             .render(),
         ),
         (
+            "rebase failed",
+            GitError::RebaseFailed {
+                target_branch: "main".into(),
+                error: "fatal: invalid upstream 'main'".into(),
+                in_progress: false,
+            }
+            .render(),
+        ),
+        (
             "conflicting changes",
             GitError::ConflictingChanges {
                 target_branch: "main".into(),
@@ -557,7 +561,7 @@ fn rejects_git_older_than_the_supported_minimum() {
     let output = cmd.output().unwrap();
 
     assert_snapshot!(String::from_utf8_lossy(&output.stderr), @"[31m✗[39m [31mGit 2.42.4 is unsupported; Worktrunk requires Git 2.43.0 or newer[39m");
-    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(output.status.code(), Some(2));
     assert!(output.stdout.is_empty());
 }
 
@@ -651,13 +655,9 @@ exec {} "$@"
     fs::write(&wrapper_git, script).unwrap();
     fs::set_permissions(&wrapper_git, fs::Permissions::from_mode(0o755)).unwrap();
 
-    let mut paths = vec![wrapper.path().to_path_buf()];
-    paths.extend(std::env::split_paths(
-        &std::env::var_os("PATH").unwrap_or_default(),
-    ));
-    let output = repo
-        .wt_command()
-        .env("PATH", std::env::join_paths(paths).unwrap())
+    let mut cmd = repo.wt_command();
+    crate::common::prepend_path(&mut cmd, wrapper.path());
+    let output = cmd
         .env(
             "WORKTRUNK_COMMIT__GENERATION__COMMAND",
             "cat >/dev/null && echo 'feat: retained commit'",
@@ -675,7 +675,12 @@ exec {} "$@"
     assert_eq!(response["stage_mode"], "all", "{response}");
     assert_eq!(repo.git_output(&["rev-list", "--count", "main..HEAD"]), "1");
     if command == "squash" {
-        assert_eq!(response["outcome"], "squashed", "{response}");
+        let outcome = if commits_ahead == 0 {
+            "committed"
+        } else {
+            "squashed"
+        };
+        assert_eq!(response["outcome"], outcome, "{response}");
     }
     assert!(
         String::from_utf8_lossy(&output.stderr).contains("display abbreviation failed"),
@@ -686,6 +691,7 @@ exec {} "$@"
 /// Post-commit template validation can fail after Git has created the commit.
 #[rstest::rstest]
 #[case::commit("commit")]
+#[case::squash("squash")]
 #[case::merge("merge")]
 fn json_retains_committed_result_after_invalid_post_commit_hook(#[case] command: &str) {
     let repo = crate::common::TestRepo::standard();
@@ -695,7 +701,7 @@ fn json_retains_committed_result_after_invalid_post_commit_hook(#[case] command:
     repo.write_test_config("[post-commit]\ninvalid = 'echo {{ unclosed'\n");
 
     let mut cmd = repo.wt_command();
-    if command == "commit" {
+    if command != "merge" {
         cmd.arg("step");
     }
     cmd.args([command, "--format=json"]);
@@ -708,7 +714,7 @@ fn json_retains_committed_result_after_invalid_post_commit_hook(#[case] command:
     let head = repo.git_output(&["rev-parse", "HEAD"]);
     assert_ne!(head, previous_head, "the commit must have completed");
     let response: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    if command == "commit" {
+    if command != "merge" {
         assert_eq!(response["commit"], head, "{response}");
     } else {
         assert_eq!(response["committed"], true, "{response}");

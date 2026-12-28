@@ -135,9 +135,9 @@ fn test_prune_skips_unmerged(mut repo: TestRepo) {
 
 /// Min-age guard: worktrees younger than threshold are skipped.
 ///
-/// With test epoch (Jan 2025) and real file creation (Feb 2026), epoch_now()
-/// returns a time before the file was created, so age is 0 — always younger
-/// than any positive threshold. This verifies the guard works.
+/// With test epoch (Jan 2025) and real file creation (the current time),
+/// epoch_now() returns a time before the file was created, so age is 0 — always
+/// younger than any positive threshold. This verifies the guard works.
 #[rstest]
 fn test_prune_min_age_skips_young(mut repo: TestRepo) {
     repo.commit("initial");
@@ -395,6 +395,44 @@ fn test_prune_skips_unborn_worktree(mut repo: TestRepo) {
     );
 }
 
+/// The unborn-worktree skip above, in a SHA-256 repository. Git reports an
+/// unborn HEAD there as 64 zeros, not 40, so a skip keyed on the SHA-1 null
+/// OID let the worktree through to `git rev-parse` and aborted the prune.
+#[test]
+fn test_prune_skips_unborn_worktree_in_sha256_repo() {
+    let repo = TestRepo::init_repo(&[
+        "init",
+        "--quiet",
+        "--initial-branch=main",
+        "--object-format=sha256",
+    ]);
+    repo.commit("initial");
+
+    let orphan_path = repo.root_path().parent().unwrap().join("repo.orphan");
+    repo.run_git(&[
+        "worktree",
+        "add",
+        "--orphan",
+        "-b",
+        "orphan",
+        orphan_path.to_str().unwrap(),
+    ]);
+
+    let output = repo
+        .wt_command()
+        .args(["step", "prune", "--yes", "--min-age=0s"])
+        .current_dir(repo.root_path())
+        .output()
+        .unwrap();
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "wt step prune should skip the unborn worktree; stderr:\n{stderr}"
+    );
+    assert!(orphan_path.exists(), "unborn worktree should remain");
+}
+
 /// Prune deletes orphan branches (integrated branches without worktrees).
 ///
 /// Two orphan branches exercise the "N branches" plural path in the summary.
@@ -427,7 +465,7 @@ fn test_prune_orphan_branches(mut repo: TestRepo) {
 /// Orphan branches (no worktree) respect the min-age guard via reflog timestamps.
 ///
 /// The branch is created at GIT_COMMITTER_DATE=2025-01-01T00:00:00Z, so its
-/// reflog entry is epoch 1735689600, and TEST_EPOCH 30 minutes later
+/// reflog entry is epoch 1735689600, and a test epoch 30 minutes later
 /// (1735691400) makes it 30 minutes old, younger than the default 1d. The
 /// commit it points at is a month older: the guard ages the branch, not the
 /// commit, so `git branch <name> main` on a days-old tip still counts as new.
@@ -539,7 +577,7 @@ fn test_prune_removals_keep_packed_branch_ages(repo: TestRepo, #[case] scan_fail
     let git_wrapper_dir = repo.home_path().join("git-wrapper");
     std::fs::create_dir_all(&git_wrapper_dir).unwrap();
     write_deletion_ordering_git_wrapper(&git_wrapper_dir, &which::which("git").unwrap());
-    prepend_path(&mut cmd, &git_wrapper_dir);
+    crate::common::prepend_path(&mut cmd, &git_wrapper_dir);
     let barrier_dir = repo.home_path().join("barrier");
     std::fs::create_dir_all(&barrier_dir).unwrap();
     cmd.env("WT_TEST_BARRIER_DIR", &barrier_dir);
@@ -873,16 +911,16 @@ fn test_prune_keeps_stale_entries_holding_work(mut repo: TestRepo) {
 
 /// Min-age check passes when worktrees are old enough.
 ///
-/// Uses a far-future epoch (2030) so real worktrees (created Feb 2026) appear
-/// ~4 years old, passing the default 1d min-age. This exercises the age
-/// fall-through path that `--min-age=0s` bypasses entirely.
+/// Uses a far-future epoch (2030) so real worktrees (created at the current
+/// time) appear years old, passing the default 1d min-age. This exercises the
+/// age fall-through path that `--min-age=0s` bypasses entirely.
 #[rstest]
 fn test_prune_min_age_passes(mut repo: TestRepo) {
     repo.commit("initial");
 
     repo.add_worktree("old-merged");
 
-    // Far-future epoch: worktrees appear ~4 years old
+    // Far-future epoch: worktrees appear years old
     let mut cmd = make_snapshot_cmd(&repo, "step", &["prune", "--dry-run"], None);
     cmd.env("WORKTRUNK_TEST_EPOCH", "1893456000"); // 2030-01-01
 
@@ -1686,7 +1724,7 @@ fn test_prune_unmerged_pre_remove_is_not_approved(mut repo: TestRepo) {
         "prune should report no removable worktrees; stderr:\n{stderr}"
     );
     assert!(
-        !stderr.contains("needs approval"),
+        !stderr.contains("approval required"),
         "unmerged pre-remove must not be requested for approval; stderr:\n{stderr}"
     );
     assert!(wt_path.exists(), "unmerged worktree should remain");
@@ -1712,7 +1750,7 @@ fn test_prune_non_current_removal_does_not_approve_post_switch(mut repo: TestRep
         "prune should not gate on post-switch for non-current removals; stderr:\n{stderr}"
     );
     assert!(
-        !stderr.contains("needs approval"),
+        !stderr.contains("approval required"),
         "primary post-switch must not be requested for approval; stderr:\n{stderr}"
     );
     assert!(
@@ -1842,11 +1880,12 @@ fn test_prune_summary_counts_declined_deletion_as_worktree_only(mut repo: TestRe
 /// Prune's hook-free removals — the rename-failure fallback included — run
 /// concurrently with the parallel `integration_reason` readers. That is safe
 /// because the chain's branch deletion is a CAS `git update-ref -d`, which never
-/// rewrites `.git/config`; a deletion mechanism that rewrites config via
-/// lockfile+rename (as `git branch -D` does — the original Windows race,
-/// #2801) would collide with those readers again. Each branch here gets a
-/// `[branch "<name>"]` section so any such regression has a section to
-/// rewrite, and the assertion watches for the Windows
+/// rewrites `.git/config`, and prune removes the deleted branches' config
+/// sections once the readers are done; a deletion mechanism that rewrites
+/// config via lockfile+rename beside them (as `git branch -D` does — the
+/// original Windows race, #2801) would collide with those readers again. Each
+/// branch here gets a `[branch "<name>"]` section so any such regression has a
+/// section to rewrite, and the assertion watches for the Windows
 /// `unable to access '.git/config'` failure.
 ///
 /// The fallback must also complete synchronously
@@ -1918,7 +1957,7 @@ fn test_prune_fallback_config_race_canary(mut repo: TestRepo) {
         let git_wrapper_dir = repo.home_path().join("git-wrapper");
         std::fs::create_dir_all(&git_wrapper_dir).unwrap();
         write_delaying_git_wrapper(&git_wrapper_dir, &which::which("git").unwrap());
-        prepend_path(&mut cmd, &git_wrapper_dir);
+        crate::common::prepend_path(&mut cmd, &git_wrapper_dir);
         cmd.env("WT_PRUNE_DELAY_BRANCH", &blocked);
         cmd.env("WT_PRUNE_BRANCH_DELETE_STARTED", &branch_delete_marker);
     }
@@ -1954,6 +1993,11 @@ fn test_prune_fallback_config_race_canary(mut repo: TestRepo) {
     assert!(
         !branches.lines().any(|branch| branch == blocked),
         "fallback branch deletion should finish before prune exits; branches:\n{branches}"
+    );
+    let config = repo.git_output(&["config", "--local", "--list", "--name-only"]);
+    assert!(
+        !config.contains("branch.merged-canary-"),
+        "prune should remove its deleted branches' config sections; config:\n{config}"
     );
 
     let _ = std::fs::remove_file(&staged_path);
@@ -2040,7 +2084,7 @@ fn test_prune_unregisters_stale_entry_when_branch_delete_races(mut repo: TestRep
     let git_wrapper_dir = repo.home_path().join("git-wrapper");
     std::fs::create_dir_all(&git_wrapper_dir).unwrap();
     write_failing_branch_delete_wrapper(&git_wrapper_dir, &which::which("git").unwrap());
-    prepend_path(&mut cmd, &git_wrapper_dir);
+    crate::common::prepend_path(&mut cmd, &git_wrapper_dir);
     cmd.env("WT_TEST_FAIL_DELETE_BRANCH", "stale-raced");
     let raced_sha = repo.git_output(&["commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "raced"]);
     cmd.env(
@@ -2187,13 +2231,11 @@ fn test_prune_reports_external_packed_ref_lock(
 /// Failure to schedule trash cleanup follows an already completed removal;
 /// it must report the error while still launching the worktree's teardown.
 #[rstest]
-#[case::named(false, false)]
-#[case::detached(true, false)]
-#[cfg_attr(unix, case::interrupted_named(false, true))]
+#[case::named(false)]
+#[case::detached(true)]
 fn test_removal_runs_post_remove_after_cleanup_spawn_failure(
     mut repo: TestRepo,
     #[case] detached: bool,
-    #[case] interrupt: bool,
 ) {
     use path_slash::PathExt as _;
 
@@ -2224,33 +2266,12 @@ fn test_removal_runs_post_remove_after_cleanup_spawn_failure(
     } else {
         cmd.args(["step", "prune", "--yes", "--min-age=0s"]);
     }
-    #[cfg(unix)]
-    if interrupt {
-        let wrapper = repo.home_path().join("git-wrapper");
-        std::fs::create_dir_all(&wrapper).unwrap();
-        write_failing_branch_delete_wrapper(&wrapper, &which::which("git").unwrap());
-        prepend_path(&mut cmd, &wrapper);
-        cmd.env("WT_TEST_FAIL_DELETE_BRANCH", "cleanup-error");
-        cmd.env("WORKTRUNK_TEST_FAIL_DELETE_INTERRUPT", "1");
-    }
     let output = cmd.output().unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr)
         .ansi_strip()
         .into_owned();
     assert!(!output.status.success(), "{stderr}");
-    if interrupt {
-        assert_eq!(
-            crate::common::shell_exit_code(&output.status),
-            Some(130),
-            "{stderr}"
-        );
-        assert_eq!(
-            repo.git_output(&["rev-parse", "cleanup-error"]),
-            repo.git_output(&["rev-parse", "main"])
-        );
-    } else {
-        assert!(stderr.contains("Failed to create log file"), "{stderr}");
-    }
+    assert!(stderr.contains("Failed to create log file"), "{stderr}");
     // The trash entry may already be gone: `wt remove`'s sweep starts a drain
     // under the shared log, which the blocked branch log doesn't stop.
     assert!(!worktree.exists());
@@ -2340,7 +2361,7 @@ fn test_prune_stages_concurrently_without_packed_ref_contention(
     let git_wrapper_dir = repo.home_path().join("git-wrapper");
     std::fs::create_dir_all(&git_wrapper_dir).unwrap();
     write_barrier_git_wrapper(&git_wrapper_dir, &which::which("git").unwrap());
-    prepend_path(&mut cmd, &git_wrapper_dir);
+    crate::common::prepend_path(&mut cmd, &git_wrapper_dir);
     let barrier_dir = repo.home_path().join("barrier");
     std::fs::create_dir_all(&barrier_dir).unwrap();
     cmd.env("WT_TEST_BARRIER_DIR", &barrier_dir);
@@ -2472,78 +2493,13 @@ touch {0}/completed-{{{{ branch }}}}
     }
 }
 
-#[cfg(unix)]
-struct PruneSignalJob {
-    keeper: std::process::Child,
-    child: Option<std::process::Child>,
-    release: std::path::PathBuf,
-}
-
-#[cfg(unix)]
-impl PruneSignalJob {
-    fn spawn(mut cmd: std::process::Command, release: std::path::PathBuf) -> Self {
-        use std::os::unix::process::CommandExt;
-        use std::process::{Command, Stdio};
-
-        let mut job = Self {
-            keeper: Command::new("sleep")
-                .arg("300")
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .process_group(0)
-                .spawn()
-                .unwrap(),
-            child: None,
-            release,
-        };
-        job.child = Some(
-            cmd.stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .process_group(job.keeper.id() as i32)
-                .spawn()
-                .unwrap(),
-        );
-        job
-    }
-
-    fn output(mut self) -> std::process::Output {
-        crate::common::wait_for("parallel prune completion", || {
-            self.child.as_mut().unwrap().try_wait().unwrap().is_some()
-        });
-        self.child.take().unwrap().wait_with_output().unwrap()
-    }
-}
-
-#[cfg(unix)]
-impl Drop for PruneSignalJob {
-    fn drop(&mut self) {
-        use nix::sys::signal::{Signal, killpg};
-        use nix::unistd::Pid;
-
-        // Captured Git commands own separate groups. Release their fixture
-        // barriers even when an assertion prevents the normal path.
-        let _ = std::fs::write(&self.release, "");
-        // The unreaped keeper reserves the group even if wt was collected.
-        let _ = killpg(Pid::from_raw(self.keeper.id() as i32), Signal::SIGKILL);
-        if let Some(child) = &mut self.child {
-            let _ = child.wait();
-        }
-        let _ = self.keeper.wait();
-    }
-}
-
-/// A signaled hook cancels the operation before its healthy sibling finishes.
-/// Release a later worktree's scan after an owned child actually dies, while
-/// its earlier or later sibling remains alive. Input order cannot delay cancellation.
+/// A signal wt receives cancels the operation before the running hooks finish.
+/// Release a later worktree's scan once wt has the signal, while one hook of
+/// the earlier worktree is still running.
 #[cfg(unix)]
 #[rstest]
-#[case::first("one")]
-#[case::later("two")]
-fn test_prune_interrupt_stops_later_parallel_removal(mut repo: TestRepo, #[case] dying_role: &str) {
+fn test_prune_interrupt_stops_later_parallel_removal(mut repo: TestRepo) {
     use std::os::unix::process::ExitStatusExt;
-    use worktrunk::trace::{TraceEntryKind, TraceResult, parse_lines};
 
     repo.commit("initial");
     repo.add_worktree("a");
@@ -2564,13 +2520,10 @@ def wait(name):
 if role == 'scan':
     (directory / 'c-scan-blocked').touch()
     wait('release-c')
-elif branch == 'a' and role == sys.argv[4]:
+elif branch == 'a' and role == 'one':
     wait('c-scan-blocked')
     wait('a-held-ready')
-    (directory / 'dying-info').write_text(f'{os.getpid()} {os.getppid()} {os.getpgrp()}')
-    wait('interrupt-child')
-    signal.signal(signal.SIGINT, signal.SIG_DFL)
-    os.kill(os.getpid(), signal.SIGINT)
+    os.kill(os.getppid(), signal.SIGINT)
 elif branch == 'a':
     (directory / 'a-held-ready').touch()
     wait('c-scan-completed')
@@ -2588,7 +2541,7 @@ else:
     let worker = shell_escape::unix::escape(worker.to_string_lossy());
     let barriers_arg = shell_escape::unix::escape(barriers.to_string_lossy());
     repo.write_test_config(&format!(
-        r#"pre-remove = {{ one = """exec python3 {worker} {{{{ branch }}}} one {barriers_arg} {dying_role}""", two = """exec python3 {worker} {{{{ branch }}}} two {barriers_arg} {dying_role}""" }}"#
+        r#"pre-remove = {{ one = """exec python3 {worker} {{{{ branch }}}} one {barriers_arg}""", two = """exec python3 {worker} {{{{ branch }}}} two {barriers_arg}""" }}"#
     ));
     let wrapper = repo.home_path().join("git-wrapper");
     std::fs::create_dir(&wrapper).unwrap();
@@ -2610,44 +2563,18 @@ esac
         ),
     );
     let mut cmd = repo.wt_command();
-    prepend_path(&mut cmd, &wrapper);
+    crate::common::prepend_path(&mut cmd, &wrapper);
     cmd.args(["-vv", "step", "prune", "--yes", "--min-age=0s"])
         .env("RAYON_NUM_THREADS", "2")
-        .env("RUST_LOG", "worktrunk::wt_trace=debug");
-    let job = PruneSignalJob::spawn(cmd, barriers.join("release-c"));
-    crate::common::wait_for_file_content(&barriers.join("dying-info"));
-    let info: Vec<i32> = std::fs::read_to_string(barriers.join("dying-info"))
-        .unwrap()
-        .split_whitespace()
-        .map(|number| number.parse().unwrap())
-        .collect();
-    assert_eq!(info[1], job.child.as_ref().unwrap().id() as i32);
-    assert_eq!(info[2], job.keeper.id() as i32);
-    std::fs::write(barriers.join("interrupt-child"), "").unwrap();
-    if dying_role == "one" {
-        let trace = repo.root_path().join(".git/wt/logs/trace.jsonl");
-        crate::common::wait_for("prune's observed child interruption", || {
-            std::fs::read_to_string(&trace).is_ok_and(|records| {
-                parse_lines(&records).into_iter().any(|entry| {
-                    matches!(entry.kind, TraceEntryKind::Command {
-                        command, result: TraceResult::Completed { success: false }, ..
-                    } if command.contains(" a one "))
-                })
-            })
-        });
-    } else {
-        // Waiting for cmd_completed would mask serial input-order waits.
-        // A zombie or reaped PID establishes actual death independently.
-        let pid = info[0].to_string();
-        crate::common::wait_for("later input child's native death", || {
-            let state = std::process::Command::new("ps")
-                .args(["-o", "stat=", "-p", &pid])
-                .output()
-                .unwrap();
-            let state = String::from_utf8_lossy(&state.stdout);
-            state.trim().is_empty() || state.trim().starts_with('Z')
-        });
-    }
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let job = crate::common::SignalJob::spawn_command(&repo, cmd, barriers.join("release-c"));
+    let trace = repo.root_path().join(".git/wt/logs/trace.jsonl");
+    let received = format!("Foreground signal received:{}", nix::libc::SIGINT);
+    crate::common::wait_for("wt to receive SIGINT", || {
+        std::fs::read_to_string(&trace).is_ok_and(|records| records.contains(&received))
+    });
     assert!(barriers.join("c-scan-blocked").exists());
     assert!(barriers.join("a-held-ready").exists());
     assert!(!barriers.join("a-held-finished").exists());
@@ -2671,8 +2598,8 @@ esac
     );
 }
 
-/// Rendering retains an earlier ordinary failure even when an already-running
-/// sibling later interrupts the operation and determines the native exit status.
+/// Rendering retains an earlier ordinary failure even when wt receives a signal
+/// while a sibling's hook still runs, which determines the native exit status.
 #[cfg(unix)]
 #[rstest]
 #[case::ordinary(false)]
@@ -2711,8 +2638,7 @@ elif branch == 'b':
     (directory / 'b-one-ready').touch()
     wait('release-b')
     if sys.argv[4] == 'interrupt':
-        signal.signal(signal.SIGINT, signal.SIG_DFL)
-        os.kill(os.getpid(), signal.SIGINT)
+        os.kill(os.getppid(), signal.SIGINT)
 "#,
     )
     .unwrap();
@@ -2725,11 +2651,10 @@ elif branch == 'b':
     let mut cmd = repo.wt_command();
     cmd.args(["-vv", "step", "prune", "--yes", "--min-age=0s"])
         .env("RAYON_NUM_THREADS", "2")
-        .env(
-            "RUST_LOG",
-            "worktrunk::wt_trace=debug,worktrunk::trace::emit=debug",
-        );
-    let job = PruneSignalJob::spawn(cmd, barriers.join("release-b"));
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let job = crate::common::SignalJob::spawn_command(&repo, cmd, barriers.join("release-b"));
     let trace = repo.root_path().join(".git/wt/logs/trace.jsonl");
     crate::common::wait_for("first prune removal's complete failure", || {
         std::fs::read_to_string(&trace).is_ok_and(|records| {
@@ -2749,7 +2674,7 @@ elif branch == 'b':
             "{output:?}"
         );
     } else {
-        assert_eq!(output.status.code(), Some(3), "{output:?}");
+        assert_eq!(output.status.code(), Some(4), "{output:?}");
     }
     let stderr = String::from_utf8_lossy(&output.stderr)
         .ansi_strip()
@@ -2766,17 +2691,11 @@ elif branch == 'b':
     assert!(failed.exists());
 }
 
-/// An accepted captured Git interrupt cancels the operation even when an
-/// earlier hook failure owns its diagnostic. Ordinary Git failures do not.
+/// An earlier hook failure owns the diagnostic and exit status when a Git
+/// command of a removal already running then fails too.
 #[cfg(unix)]
 #[rstest]
-#[case::ordinary(false)]
-#[case::native_interrupt(true)]
-fn test_prune_preserves_prior_failure_after_captured_git_error(
-    mut repo: TestRepo,
-    #[case] interrupt: bool,
-) {
-    use std::os::unix::process::ExitStatusExt;
+fn test_prune_preserves_prior_failure_after_captured_git_error(mut repo: TestRepo) {
     use worktrunk::trace::{TraceEntryKind, parse_lines};
 
     repo.commit("initial");
@@ -2788,7 +2707,7 @@ fn test_prune_preserves_prior_failure_after_captured_git_error(
     let worker = repo.home_path().join("worker.py");
     std::fs::write(
         &worker,
-        r#"import os, pathlib, signal, sys, time
+        r#"import pathlib, sys, time
 branch, role, directory = sys.argv[1], sys.argv[2], pathlib.Path(sys.argv[3])
 def wait(name):
     deadline = time.monotonic() + 15
@@ -2799,9 +2718,6 @@ def wait(name):
 if role == 'delete':
     (directory / 'b-at-delete').touch()
     wait('release-b')
-    if sys.argv[4] == 'interrupt':
-        signal.signal(signal.SIGINT, signal.SIG_DFL)
-        os.kill(os.getpid(), signal.SIGINT)
     sys.exit(7)
 elif branch == 'a':
     wait('b-at-delete')
@@ -2812,7 +2728,6 @@ elif branch == 'a':
     .unwrap();
     let worker = shell_escape::unix::escape(worker.to_string_lossy());
     let barriers_arg = shell_escape::unix::escape(barriers.to_string_lossy());
-    let mode = if interrupt { "interrupt" } else { "ordinary" };
     repo.write_test_config(&format!(
         r#"pre-remove = """exec python3 {worker} {{{{ branch }}}} hook {barriers_arg}""""#
     ));
@@ -2821,17 +2736,16 @@ elif branch == 'a':
     write_prune_git_wrapper(
         &wrapper,
         &which::which("git").unwrap(),
-        &format!("if has_delete b; then exec python3 {worker} b delete {barriers_arg} {mode}; fi"),
+        &format!("if has_delete b; then exec python3 {worker} b delete {barriers_arg}; fi"),
     );
     let mut cmd = repo.wt_command();
-    prepend_path(&mut cmd, &wrapper);
+    crate::common::prepend_path(&mut cmd, &wrapper);
     cmd.args(["-vv", "step", "prune", "--yes", "--min-age=0s"])
         .env("RAYON_NUM_THREADS", "2")
-        .env(
-            "RUST_LOG",
-            "worktrunk::wt_trace=debug,worktrunk::trace::emit=debug",
-        );
-    let job = PruneSignalJob::spawn(cmd, barriers.join("release-b"));
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let job = crate::common::SignalJob::spawn_command(&repo, cmd, barriers.join("release-b"));
     let trace = repo.root_path().join(".git/wt/logs/trace.jsonl");
     crate::common::wait_for("ordinary failure before captured Git error", || {
         std::fs::read_to_string(&trace).is_ok_and(|records| {
@@ -2843,15 +2757,7 @@ elif branch == 'a':
     assert!(barriers.join("b-at-delete").exists());
     std::fs::write(barriers.join("release-b"), "").unwrap();
     let output = job.output();
-    if interrupt {
-        assert_eq!(
-            output.status.signal(),
-            Some(nix::libc::SIGINT),
-            "{output:?}"
-        );
-    } else {
-        assert_eq!(output.status.code(), Some(3), "{output:?}");
-    }
+    assert_eq!(output.status.code(), Some(4), "{output:?}");
     let stderr = String::from_utf8_lossy(&output.stderr)
         .ansi_strip()
         .into_owned();
@@ -2872,22 +2778,17 @@ enum SerializedDeleteFailure {
     Moved,
     Locked,
     ClassificationError,
-    MutationInterrupt,
-    ClassificationInterrupt,
 }
 
 /// All worktrees stage and clean up while the first CAS is blocked. Waiting
-/// deletions never overlap, and one candidate's ordinary failure does not
-/// strand already-waiting peers. Interrupts stop every later Git mutation,
-/// including when interruption happens while classifying the first failure.
+/// deletions never overlap, and one candidate's failure does not strand
+/// already-waiting peers.
 #[cfg(unix)]
 #[rstest]
 #[case::deleted(SerializedDeleteFailure::None)]
 #[case::moved(SerializedDeleteFailure::Moved)]
 #[case::locked(SerializedDeleteFailure::Locked)]
 #[case::classification_error(SerializedDeleteFailure::ClassificationError)]
-#[case::mutation_interrupt(SerializedDeleteFailure::MutationInterrupt)]
-#[case::classification_interrupt(SerializedDeleteFailure::ClassificationInterrupt)]
 fn test_prune_serializes_safe_deletions(
     mut repo: TestRepo,
     #[case] failure: SerializedDeleteFailure,
@@ -2925,21 +2826,15 @@ fn test_prune_serializes_safe_deletions(
 if [ "$1 $2 $3 $4" = 'show-ref --verify --hash --' ] &&
    [ -f "$WORKTRUNK_TEST_CAS_BARRIERS/locked-ref" ] &&
    [ "$5" = "$(cat "$WORKTRUNK_TEST_CAS_BARRIERS/locked-ref")" ]; then
-  case "$WORKTRUNK_TEST_CAS_FAILURE" in
-    classification-error)
-      touch "$WORKTRUNK_TEST_CAS_BARRIERS/classification-error"
-      printf 'classification unavailable\n' >&2
-      exit 128
-      ;;
-    classification-interrupt)
-      touch "$WORKTRUNK_TEST_CAS_BARRIERS/classification-interrupt"
-      kill -INT $$
-      ;;
-  esac
+  if [ "$WORKTRUNK_TEST_CAS_FAILURE" = classification-error ]; then
+    touch "$WORKTRUNK_TEST_CAS_BARRIERS/classification-error"
+    printf 'classification unavailable\n' >&2
+    exit 128
+  fi
 fi
 if [ "$1 $2" = 'update-ref -d' ] &&
    mkdir "$WORKTRUNK_TEST_CAS_BARRIERS/first" 2>/dev/null; then
-  printf '%s\n' "$3" > "$WORKTRUNK_TEST_CAS_BARRIERS/first-ref"
+  printf '%s\n' "$4" > "$WORKTRUNK_TEST_CAS_BARRIERS/first-ref"
   i=0
   while [ ! -f "$WORKTRUNK_TEST_CAS_BARRIERS/release" ]; do
     i=$((i+1))
@@ -2951,17 +2846,13 @@ if [ "$1 $2" = 'update-ref -d' ] &&
   done
   case "$WORKTRUNK_TEST_CAS_FAILURE" in
     moved)
-      {real} update-ref "$3" "$WORKTRUNK_TEST_CAS_ADVANCE" || exit 2
+      {real} update-ref "$4" "$WORKTRUNK_TEST_CAS_ADVANCE" || exit 2
       ;;
-    locked|classification-error|classification-interrupt)
-      printf '%s\n' "$3" > "$WORKTRUNK_TEST_CAS_BARRIERS/locked-ref"
-      lock="$WORKTRUNK_TEST_CAS_COMMON/$3.lock"
+    locked|classification-error)
+      printf '%s\n' "$4" > "$WORKTRUNK_TEST_CAS_BARRIERS/locked-ref"
+      lock="$WORKTRUNK_TEST_CAS_COMMON/$4.lock"
       mkdir -p "${{lock%/*}}"
       printf 'external writer\n' > "$lock"
-      ;;
-    mutation-interrupt)
-      touch "$WORKTRUNK_TEST_CAS_BARRIERS/mutation-interrupt"
-      kill -INT $$
       ;;
   esac
 fi
@@ -2973,16 +2864,9 @@ fi
         SerializedDeleteFailure::Moved => "moved",
         SerializedDeleteFailure::Locked => "locked",
         SerializedDeleteFailure::ClassificationError => "classification-error",
-        SerializedDeleteFailure::MutationInterrupt => "mutation-interrupt",
-        SerializedDeleteFailure::ClassificationInterrupt => "classification-interrupt",
     };
-    let interrupted = matches!(
-        failure,
-        SerializedDeleteFailure::MutationInterrupt
-            | SerializedDeleteFailure::ClassificationInterrupt
-    );
     let mut cmd = repo.wt_command();
-    prepend_path(&mut cmd, &wrapper);
+    crate::common::prepend_path(&mut cmd, &wrapper);
     let mut child = cmd
         .env("RAYON_NUM_THREADS", "8")
         .env("RUST_LOG", "worktrunk::git::ref_deletion=debug")
@@ -3050,7 +2934,7 @@ fi
         "{stderr}"
     );
     let calls = prune_delete_calls(&wrapper);
-    assert_eq!(calls.len(), if interrupted { 1 } else { 8 }, "{stderr}");
+    assert_eq!(calls.len(), 8, "{stderr}");
     let first_ref = std::fs::read_to_string(barriers.join("first-ref")).unwrap();
     let mut attempted = std::collections::HashSet::new();
     for call in calls {
@@ -3070,8 +2954,7 @@ fi
             .args(["rev-parse", "--verify", &reference])
             .run()
             .unwrap();
-        let retained = interrupted
-            || (failure != SerializedDeleteFailure::None && reference == first_ref.trim());
+        let retained = failure != SerializedDeleteFailure::None && reference == first_ref.trim();
         assert_eq!(result.status.success(), retained, "{name}: {stderr}");
         if retained {
             assert_eq!(
@@ -3084,14 +2967,7 @@ fi
             );
         }
     }
-    if interrupted {
-        assert_eq!(
-            crate::common::shell_exit_code(&output.status),
-            Some(130),
-            "{stderr}"
-        );
-        assert!(barriers.join(mode).exists());
-    } else if failure == SerializedDeleteFailure::Moved {
+    if failure == SerializedDeleteFailure::Moved {
         assert!(stderr.contains("moved during deletion"), "{stderr}");
     } else if failure != SerializedDeleteFailure::None {
         assert!(stderr.contains(".lock"), "{stderr}");
@@ -3140,7 +3016,7 @@ fi
 "#,
     );
     let mut cmd = repo.wt_command();
-    prepend_path(&mut cmd, &wrapper);
+    crate::common::prepend_path(&mut cmd, &wrapper);
     let child = cmd
         .current_dir(&original)
         .env("WORKTRUNK_TEST_CURRENT_BARRIERS", &barriers)
@@ -3221,7 +3097,7 @@ fn test_prune_removal_failure_aborts_remaining_queue(repo: TestRepo) {
     let git_wrapper_dir = repo.home_path().join("git-wrapper");
     std::fs::create_dir_all(&git_wrapper_dir).unwrap();
     write_failing_branch_delete_wrapper(&git_wrapper_dir, &which::which("git").unwrap());
-    prepend_path(&mut cmd, &git_wrapper_dir);
+    crate::common::prepend_path(&mut cmd, &git_wrapper_dir);
     cmd.env("WT_TEST_FAIL_DELETE_BRANCH", "abort-a");
 
     let output = cmd
@@ -3272,15 +3148,15 @@ fn write_prune_git_wrapper(dir: &std::path::Path, real_git: &std::path::Path, bo
     let script = format!(
         r#"#!/bin/sh
 if [ "$1 $2" = 'update-ref -d' ]; then
-  printf '%s\n%s\n' "$3" "$4" > {shell_dir}/delete-$$
+  printf '%s\n%s\n' "$4" "$5" > {shell_dir}/delete-$$
 fi
 has_delete() {{
-  [ "$original_command" = "update-ref -d refs/heads/$1" ]
+  [ "$original_command" = "update-ref -d --no-deref refs/heads/$1" ]
 }}
 run_git() {{
   {real_git} "$@"
 }}
-original_command="$1 $2 $3"
+original_command="$1 $2 $3 $4"
 {body}
 run_git "$@"
 "#
@@ -3317,7 +3193,6 @@ fn write_failing_branch_delete_wrapper(dir: &std::path::Path, real_git: &std::pa
         &format!(
             r#"
 if has_delete "$WT_TEST_FAIL_DELETE_BRANCH"; then
-  [ -z "$WORKTRUNK_TEST_FAIL_DELETE_INTERRUPT" ] || kill -INT "$$"
   if [ -n "$WORKTRUNK_TEST_FAIL_DELETE_REPLACEMENT_SHA" ]; then
     {real} update-ref "refs/heads/$WT_TEST_FAIL_DELETE_BRANCH" "$WORKTRUNK_TEST_FAIL_DELETE_REPLACEMENT_SHA" || exit 2
   else
@@ -3400,22 +3275,6 @@ if [ "$1 $2" = "fsmonitor--daemon stop" ]; then
 fi
 "#,
     );
-}
-
-#[cfg(unix)]
-fn prepend_path(cmd: &mut std::process::Command, dir: &std::path::Path) {
-    let (path_var_name, current_path) = std::env::vars_os()
-        .find(|(key, _)| key.eq_ignore_ascii_case("PATH"))
-        .map(|(key, value)| (key, Some(value)))
-        .unwrap_or_else(|| ("PATH".into(), None));
-    let mut paths: Vec<std::path::PathBuf> = current_path
-        .as_deref()
-        .map(std::env::split_paths)
-        .into_iter()
-        .flatten()
-        .collect();
-    paths.insert(0, dir.to_path_buf());
-    cmd.env(path_var_name, std::env::join_paths(paths).unwrap());
 }
 
 #[cfg(unix)]
@@ -3550,4 +3409,211 @@ fn test_prune_exclusive_pre_remove_hooks_inherit_stdin(
         "exclusive hook input\n"
     );
     crate::common::assert_worktree_removed(&worktree);
+}
+
+/// `--no-delete-branch` keeps every branch: an integrated worktree is removed
+/// with its branch retained, a stale entry is pruned with its branch retained,
+/// and an integrated branch with no worktree is no candidate at all, since
+/// deleting it is its only action.
+#[rstest]
+fn test_prune_no_delete_branch_keeps_branches(mut repo: TestRepo) {
+    repo.commit("initial");
+    let live = repo.add_worktree("merged-live");
+    let stale = repo.add_worktree("merged-stale");
+    std::fs::remove_dir_all(&stale).unwrap();
+    repo.create_branch("orphan");
+
+    let output = repo
+        .wt_command()
+        .args([
+            "step",
+            "prune",
+            "--no-delete-branch",
+            "--yes",
+            "--min-age=0s",
+        ])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr)
+        .ansi_strip()
+        .into_owned();
+    assert!(output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("Pruned 2 worktrees\n"),
+        "summary should count only the 2 pruned worktrees (not retained branches):\n{stderr}"
+    );
+
+    assert!(!live.exists(), "the integrated worktree should be removed");
+    for branch in ["merged-live", "merged-stale", "orphan"] {
+        repo.run_git(&["rev-parse", "--verify", &format!("refs/heads/{branch}")]);
+    }
+    let worktrees = repo.git_output(&["worktree", "list", "--porcelain"]);
+    assert!(
+        !worktrees.contains("merged-stale"),
+        "the stale entry should be pruned; got:\n{worktrees}"
+    );
+}
+
+/// `[remove] delete-branch = false` applies to prune as it does to
+/// `wt remove`: the dry run reports no branch deletion and drops the orphan,
+/// and `--delete-branch` restores deletion for one run.
+#[rstest]
+fn test_prune_respects_remove_delete_branch_config(mut repo: TestRepo) {
+    repo.commit("initial");
+    repo.write_test_config(
+        r#"[remove]
+delete-branch = false
+"#,
+    );
+    repo.add_worktree("merged");
+    repo.create_branch("orphan");
+
+    let dry_run = |extra: &[&str]| -> serde_json::Value {
+        let output = repo
+            .wt_command()
+            .args([
+                "step",
+                "prune",
+                "--dry-run",
+                "--format=json",
+                "--min-age=0s",
+            ])
+            .args(extra)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+
+    let kept = dry_run(&[]);
+    let kept = kept.as_array().unwrap();
+    assert_eq!(kept.len(), 1, "only the worktree is a candidate: {kept:?}");
+    assert_eq!(kept[0]["branch"], "merged");
+    assert_eq!(kept[0]["branch_deleted"], false);
+
+    let deleted = dry_run(&["--delete-branch"]);
+    let deleted = deleted.as_array().unwrap();
+    assert_eq!(deleted.len(), 2, "worktree and orphan: {deleted:?}");
+    assert!(
+        deleted.iter().all(|c| c["branch_deleted"] == true),
+        "{deleted:?}"
+    );
+}
+
+/// `--no-hooks` runs no project hooks and skips loading `.config/wt.toml`, so
+/// an unapproved `pre-remove` neither runs nor holds the candidate back, and
+/// a malformed `.config/wt.toml` does not block pruning.
+#[rstest]
+fn test_prune_no_hooks_skips_unapproved_hooks(mut repo: TestRepo) {
+    let (wt_path, marker) = prune_pre_remove_setup(&mut repo);
+
+    let output = repo
+        .wt_command()
+        .args([
+            "step",
+            "prune",
+            "--foreground",
+            "--no-hooks",
+            "--min-age=0s",
+        ])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(!stderr.contains("approval required"), "{stderr}");
+    assert!(!wt_path.exists(), "the merged worktree should be removed");
+    assert!(!marker.exists(), "the pre-remove hook must not run");
+
+    let malformed_wt = repo.add_worktree("merged-malformed");
+    repo.write_project_config("invalid = [toml");
+
+    let failed = repo
+        .wt_command()
+        .args(["step", "prune", "--foreground", "--min-age=0s"])
+        .output()
+        .unwrap();
+    assert!(
+        !failed.status.success(),
+        "enabled hooks should fail on malformed .config/wt.toml; stderr:\n{}",
+        String::from_utf8_lossy(&failed.stderr)
+    );
+    assert!(
+        malformed_wt.exists(),
+        "failed prune should leave the worktree in place"
+    );
+
+    let output = repo
+        .wt_command()
+        .args([
+            "step",
+            "prune",
+            "--foreground",
+            "--no-hooks",
+            "--min-age=0s",
+        ])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(
+        !malformed_wt.exists(),
+        "the merged worktree should be removed even with malformed .config/wt.toml"
+    );
+}
+
+/// `--reap` scans each removed worktree for processes before removing it.
+#[cfg(unix)]
+#[rstest]
+fn test_prune_reap_no_processes(mut repo: TestRepo) {
+    repo.commit("initial");
+    let wt_path = repo.add_worktree("merged-reap");
+
+    let output = repo
+        .wt_command()
+        .args(["step", "prune", "--reap", "--yes", "--min-age=0s"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(
+        stderr
+            .ansi_strip()
+            .contains("No processes to reap under merged-reap worktree"),
+        "{stderr}"
+    );
+    assert!(!wt_path.exists());
+}
+
+/// A default branch renamed after `worktrunk.default-branch` cached the old
+/// name: prune names the stale cache and how to reset it instead of git's
+/// `Needed a single revision`.
+#[rstest]
+fn test_prune_with_stale_default_branch_cache(mut repo: TestRepo) {
+    let worktree_path = repo.add_worktree("feature");
+    repo.run_git(&["config", "worktrunk.default-branch", "main"]);
+    repo.run_git(&["branch", "-m", "main", "next"]);
+
+    for args in [
+        &["prune", "--dry-run", "--min-age=0s"][..],
+        &["prune", "--yes", "--min-age=0s"][..],
+    ] {
+        let output = make_snapshot_cmd(&repo, "step", args, None)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr)
+            .ansi_strip()
+            .into_owned();
+        assert!(!output.status.success(), "{stderr}");
+        assert!(
+            stderr.contains("Default branch main does not exist locally")
+                && stderr.contains("wt config state default-branch clear")
+                && !stderr.contains("Needed a single revision"),
+            "{stderr}"
+        );
+    }
+    assert!(worktree_path.exists());
 }

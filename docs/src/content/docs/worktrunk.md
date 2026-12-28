@@ -88,7 +88,7 @@ git branch -d feat</code></pre></td>
     <tr>
       <td>List with status</td>
       <td data-label="Worktrunk"><code>wt list</code></td>
-      <td data-label="Plain git"><span class="cmd-compare-value"><code>git worktree list</code> (paths only)</span></td>
+      <td data-label="Plain git"><code>git worktree list</code> (paths only)</td>
     </tr>
   </tbody>
 </table>
@@ -146,7 +146,7 @@ git-wt config shell install
 
 Alternatively, disable Windows Terminal's alias (Settings → Apps → Advanced app settings → App execution aliases → "Terminal"/"Terminal Preview") to use `wt` directly.
 
-> Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/) — [policy](/code-signing/).
+> Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/) — [Code signing policy](/code-signing/).
 
 **Arch Linux:**
 

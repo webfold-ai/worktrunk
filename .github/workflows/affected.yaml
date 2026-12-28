@@ -101,7 +101,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-24.04
+          - os: ubuntu-26.04
             name: linux
           - os: macos-26
             name: macos
@@ -122,14 +122,6 @@ jobs:
         # llvm-tools below), which must not overwrite the shared cache that
         # `test` saves for everyone else.
         save-cache: "false"
-
-    - name: "Use fast D: drive for temp files (Windows)"
-      if: runner.os == 'Windows'
-      shell: pwsh
-      run: |
-        New-Item -ItemType Directory -Force -Path "D:\tmp" | Out-Null
-        echo "TEMP=D:\tmp" >> $env:GITHUB_ENV
-        echo "TMP=D:\tmp" >> $env:GITHUB_ENV
 
     - name: Install cargo-affected
       uses: baptiste0928/cargo-install@v3
@@ -178,7 +170,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-24.04
+          - os: ubuntu-26.04
             name: linux
           - os: macos-26
             name: macos
@@ -217,14 +209,6 @@ jobs:
         # the job that most needs the shared key — a per-job cache would have
         # no main baseline (it never runs on main) and cold-build every PR.
         save-cache: "false"
-
-    - name: "Use fast D: drive for temp files (Windows)"
-      if: runner.os == 'Windows'
-      shell: pwsh
-      run: |
-        New-Item -ItemType Directory -Force -Path "D:\tmp" | Out-Null
-        echo "TEMP=D:\tmp" >> $env:GITHUB_ENV
-        echo "TMP=D:\tmp" >> $env:GITHUB_ENV
 
     # Restore AFTER test-setup so we land on top of rust-cache's tar
     # extraction. rust-cache's restore step calls `cleanTargetDir` on a

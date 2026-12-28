@@ -211,7 +211,7 @@ def prepare_with_hooks(env: DemoEnv, include_deps: bool = False):
     dev_cmd = "npm run dev -- --port {{ branch | hash_port }}"
     cleanup_cmd = "flyctl scale count 0"
 
-    post_start = ["[post-create]"]
+    post_start = ["[post-start]"]
     approved = []
     if include_deps:
         post_start.append('deps = "npm install"')
@@ -242,7 +242,7 @@ def prepare_merge_demo(
 def prepare_switch(env: DemoEnv):
     """Switch demo with Claude Code UI."""
     dev_cmd = "npm run dev -- --port {{ branch | hash_port }}"
-    hooks_config = f"""[post-create]
+    hooks_config = f"""[post-start]
 copy = "wt step copy-ignored"
 dev = "{dev_cmd}"
 """
@@ -269,7 +269,7 @@ dev = "{dev_cmd}"
 def prepare_devserver(env: DemoEnv):
     """Setup for wt-devserver demo - shows URL column in wt list."""
     dev_cmd = "npm run dev -- --port {{ branch | hash_port }}"
-    hooks_config = f'''[post-create]
+    hooks_config = f'''[post-start]
 dev = "{dev_cmd}"
 
 [list]
@@ -349,7 +349,7 @@ mod tests {
 
 def prepare_zellij_omnibus(env: DemoEnv):
     """Setup for wt-zellij-omnibus demo - comprehensive showcase."""
-    hooks_config = """[post-create]
+    hooks_config = """[post-start]
 dev = "npm run dev -- --port {{ branch | hash_port }}"
 
 [pre-merge]
@@ -370,7 +370,7 @@ url = "http://localhost:{{ branch | hash_port }}"
 
     # Zellij + Fish configs (with --create in wsl abbreviation)
     setup_zellij_config(env, default_cwd=str(env.repo))
-    setup_fish_config(env, wsl_create=True)
+    setup_fish_config(env)
 
     # Claude Code config with pre-approved tools
     worktree_branches = ["api", "auth", "billing", "feature"]
@@ -521,7 +521,9 @@ def record_demo(
         with prepared_demo_env(output_name, themes[0], setup_func) as env:
             replacements = build_tape_replacements(env, REPO_ROOT)
             output_txt = mode_out_dir / f"{output_name}.txt"
-            record_text(env, tape_path, output_txt, replacements, REPO_ROOT)
+            record_text(
+                env, tape_path, output_txt, replacements, REPO_ROOT, vhs_binary
+            )
         elapsed = time.monotonic() - t0
         print(f"✓ {output_name}: Text saved ({elapsed:.0f}s)")
         return elapsed
@@ -702,10 +704,6 @@ Examples:
     if not args.text and not args.snapshot:
         check_dependencies(["delta"])
         check_ffmpeg_libass()
-
-    # Kill stale Zellij processes from previous demo runs (they interfere
-    # with new recordings by holding locks or sockets)
-    subprocess.run(["pkill", "-f", "zellij.*wt-demos"], capture_output=True)
 
     # Ensure VHS is built (requires Go)
     vhs_binary = str(ensure_vhs_binary())

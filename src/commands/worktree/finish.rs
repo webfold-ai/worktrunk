@@ -7,17 +7,15 @@
 //! 1. Capture the feature worktree's path + commit BEFORE removal — afterward
 //!    the worktree directory is gone, but post-merge hooks still need to
 //!    reference it via Active template overrides.
-//! 2. Decide whether to remove the feature worktree. Six conditions preserve
-//!    it: `--no-remove`, on-target, primary-worktree, locked, nested
-//!    worktrees, and default-branch. Otherwise `ensure_clean` gates removal and
-//!    `handle_merge_remove_output` performs it (sharing the staging path with
-//!    `wt remove`).
+//! 2. Decide whether to remove the feature worktree. Unless a condition
+//!    preserves it, `ensure_clean` gates removal and `handle_remove_output`
+//!    performs it (sharing the staging path with `wt remove`).
 //! 3. Register the post-merge hook with the announcer. The caller owns
 //!    `flush()` because it's a command-level lifecycle operation, not part of
 //!    the finish sequence.
 //!
 //! The capture-before-removal ordering is enforced inside this function:
-//! `feature_commit` is read via `git rev-parse HEAD` before the removal branch
+//! `feature_commit` is read from HEAD before the removal branch
 //! runs, so post-merge hooks see the right SHA even after the worktree is
 //! gone.
 
@@ -26,11 +24,10 @@ use std::path::Path;
 use worktrunk::HookType;
 use worktrunk::config::UserConfig;
 use worktrunk::git::{BranchDeletionMode, Repository};
-use worktrunk::path::format_path_for_display;
 use worktrunk::styling::{eprintln, info_message};
 
 use super::types::{RemovalPlan, SharedBranchCheckout};
-use crate::commands::command_executor::CommandContext;
+use crate::commands::command_executor::{CommandContext, ForegroundStdin};
 use crate::commands::context::CommandEnv;
 use crate::commands::hook_plan::{ApprovedHookPlan, register_planned};
 use crate::commands::hooks::HookAnnouncer;
@@ -39,8 +36,8 @@ use crate::commands::repository_ext::{
 };
 use crate::commands::template_vars::TemplateVars;
 use crate::output::{
-    CommandFailure, CommandResult, handle_merge_remove_output, post_hook_display_path,
-    pre_hook_display_path,
+    BackgroundFallbackMode, CommandFailure, CommandResult, RemovalExecution, handle_remove_output,
+    post_hook_display_path, pre_hook_display_path,
 };
 
 /// Inputs to [`finish_after_merge`]. Owned by the caller; this struct just
@@ -101,10 +98,7 @@ pub fn finish_after_merge(
     // subprocess when nothing reads the result (`--no-remove --no-hooks`).
     let mut feature_vars = TemplateVars::new().with_active_worktree(&env.worktree_path);
     let feature_commit = if verify || remove {
-        repo.current_worktree()
-            .run_command(&["rev-parse", "HEAD"])
-            .ok()
-            .map(|s| s.trim().to_string())
+        repo.current_worktree().head_sha()?
     } else {
         None
     };
@@ -140,16 +134,6 @@ pub fn finish_after_merge(
         };
         eprintln!("{}", info_message(msg));
         false
-    } else if let Some(nested) = worktrunk::git::remove::nested_worktree(repo, &env.worktree_path)?
-    {
-        eprintln!(
-            "{}",
-            info_message(format!(
-                "Worktree preserved (contains worktree @ {})",
-                format_path_for_display(&nested)
-            ))
-        );
-        false
     } else if repo.default_branch().as_deref() == Some(current_branch) {
         // `wt remove` refuses the default branch without `-D`, and merge always
         // uses SafeDelete. The merge already landed, so preserve the worktree
@@ -175,23 +159,26 @@ pub fn finish_after_merge(
         // A retained branch has no deletion to justify, so the integration
         // check is skipped rather than computed and discarded — same shape as
         // `prepare_worktree_removal`'s Phase 5.
-        let (deletion_mode, display_target, integration_reason) = if branch_checked_out_at.is_some()
-        {
-            (BranchDeletionMode::Keep, None, None)
-        } else {
-            let (integration_reason, effective_target) = compute_integration_reason(
-                repo,
-                &repo.capture_refs()?,
-                Some(current_branch),
-                Some(target_branch),
-                BranchDeletionMode::SafeDelete,
-            );
-            (
-                BranchDeletionMode::SafeDelete,
-                effective_target.or_else(|| Some(target_branch.to_string())),
-                integration_reason,
-            )
-        };
+        let (deletion_mode, display_target, integration_reason, missing_default_branch) =
+            if branch_checked_out_at.is_some() {
+                (BranchDeletionMode::Keep, None, None, None)
+            } else {
+                let check = compute_integration_reason(
+                    repo,
+                    &repo.capture_refs()?,
+                    Some(current_branch),
+                    Some(target_branch),
+                    BranchDeletionMode::SafeDelete,
+                );
+                (
+                    BranchDeletionMode::SafeDelete,
+                    check
+                        .effective_target
+                        .or_else(|| Some(target_branch.to_string())),
+                    check.reason,
+                    check.missing_default_branch,
+                )
+            };
 
         // No config snapshot: `pre-remove` / `post-remove` were selected and
         // frozen into `plan` at the gate (anchored at `feature_path`), so the
@@ -204,6 +191,7 @@ pub fn finish_after_merge(
             deletion_mode,
             target_branch: display_target,
             integration_reason,
+            missing_default_branch,
             force_worktree: false,
             removed_commit: feature_commit.clone(),
             branch_checked_out_at,
@@ -211,8 +199,15 @@ pub fn finish_after_merge(
         // The fate is dropped: merge's own reporting (`removed` in the JSON
         // blob, the removal messages) doesn't itemize the branch, and the
         // handler has already narrated any retention.
-        handle_merge_remove_output(&remove_result, plan, announcer)
-            .map_err(|failure| failure.map_result(|_| true))?;
+        handle_remove_output(
+            &remove_result,
+            RemovalExecution::Background(BackgroundFallbackMode::Detached),
+            ForegroundStdin::Inherit,
+            plan,
+            false,
+            announcer,
+        )
+        .map_err(|failure| failure.map_result(|_| true))?;
         true
     };
 

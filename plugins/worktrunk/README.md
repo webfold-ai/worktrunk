@@ -9,12 +9,13 @@ Requires `wt` v0.81.0 or later ([worktrunk.dev](https://worktrunk.dev)).
 1. **Configuration skill** — Guides LLM-powered commit message setup, project hooks (pre-start, pre-merge), and worktree path customization
 2. **Activity tracking** — Shows which branches have active Claude sessions via indicators in `wt list`
 3. **`/wt-switch-create` command** — Creates a worktrunk worktree and moves the current Claude session into it
+4. **`/wt-diff` pane** — Lists the worktrees the session has worked in, beside the conversation, with the selected one's `wt step diff` ([docs](https://worktrunk.dev/claude-code/#wt-diff-pane-claude-code-only))
 
 ## What the hooks run
 
 Every hook runs `wt config plugins claude hook` through `hooks/wt.sh`; that subcommand reads Claude Code's hook payload and acts on its event:
 
-- **Activity markers**: `UserPromptSubmit`, `Notification`, `Stop`, and `PreToolUse` on `AskUserQuestion` set the branch's marker; `SessionEnd` clears it.
+- **Activity markers**: `UserPromptSubmit`, `Notification`, `Stop`, `StopFailure` (a turn that ends on an API error), `Interrupt` (an interrupted turn), and `PreToolUse` on `AskUserQuestion` set the branch's marker; `SessionEnd` clears it.
 - **Worktree creation and removal**: when Claude Code creates or removes a worktree, the `WorktreeCreate` and `WorktreeRemove` hooks run `wt switch --create` (plain `wt switch` when the branch already exists, which returns its worktree) and `wt remove` in place of Claude Code's own `git worktree` commands, so the worktree follows worktrunk's path layout and runs the project's approved worktrunk hooks.
 - **`EnterWorktree` approval**: the `PermissionRequest` hook allows an `EnterWorktree` call without a dialog when its path is a worktree of the current repository at the location worktrunk's `worktree-path` template gives its branch. Every other request shows Claude Code's usual dialog and sets the branch's marker to 💬 while it waits.
 

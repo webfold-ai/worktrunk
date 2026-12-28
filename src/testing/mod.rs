@@ -27,17 +27,18 @@
 //!
 //! ## Environment Isolation
 //!
-//! No `git` the suite runs reads the developer's `~/.gitconfig`. The
-//! guarantee is `shell_exec::HERMETIC_TEST_GIT_ENV` — the deny pair pointing
+//! No `git` the suite runs reads the developer's `~/.gitconfig`, or their
+//! `~/.config/git/ignore` and `~/.config/git/attributes`. The guarantee is
+//! `shell_exec::HERMETIC_TEST_GIT_ENV` — the deny pair pointing
 //! `GIT_CONFIG_GLOBAL` and `GIT_CONFIG_SYSTEM` at a path that does not exist,
-//! plus `user.useConfigOnly` through `GIT_CONFIG_COUNT` so a git with no
-//! identity fails rather than guessing one from the host — applied to every
-//! child at its spawn site. For the git that *production* code spawns while a
-//! test drives it in-process, the spawn site is `Cmd`, and the harness has no
-//! per-command hook there; instead the fixture constructors latch
-//! `shell_exec::enable_hermetic_test_env`, and `Cmd` applies the floor to
-//! every child while the latch is set. (A test cannot set its own process
-//! environment instead — under `cargo test` tests are parallel threads, and
+//! plus settings through `GIT_CONFIG_COUNT`, such as `user.useConfigOnly` so a
+//! git with no identity fails rather than guessing one from the host — applied
+//! to every child at its spawn site. For the git that *production* code spawns
+//! while a test drives it in-process, the spawn site is `Cmd`, and the harness
+//! has no per-command hook there; instead the fixture constructors latch
+//! `shell_exec::enable_hermetic_test_env`, and `Cmd` applies the floor to every
+//! child while the latch is set. (A test cannot set its own process environment
+//! instead — under `cargo test` tests are parallel threads, and
 //! `std::env::set_var` beside them is the race that makes it `unsafe`; the
 //! atomic latch is sound from any thread.)
 //!
@@ -532,15 +533,16 @@ pub fn allow_network_transports(cmd: &mut Command) {
     cmd.env_remove("GIT_ALLOW_PROTOCOL");
 }
 
-/// Overrides for each agent CLI's `is_*_available()` check: "1" or "0" stands
+/// Overrides for each agent CLI's `program_installed` check: "1" or "0" stands
 /// in for the `which` lookup. [`configure_cli_command`] sets each to "0".
-const AGENT_CLI_DETECTION_VARS: [&str; 6] = [
+const AGENT_CLI_DETECTION_VARS: [&str; 7] = [
+    "WORKTRUNK_TEST_AGY_INSTALLED",
     "WORKTRUNK_TEST_CLAUDE_INSTALLED",
     "WORKTRUNK_TEST_CODEX_INSTALLED",
+    "WORKTRUNK_TEST_COPILOT_INSTALLED",
     "WORKTRUNK_TEST_OPENCODE_INSTALLED",
     "WORKTRUNK_TEST_PI_INSTALLED",
     "WORKTRUNK_TEST_OMP_INSTALLED",
-    "WORKTRUNK_TEST_GEMINI_INSTALLED",
 ];
 
 /// Determinism knobs every isolated wt subprocess needs, whatever it's
@@ -578,11 +580,12 @@ pub const STATIC_TEST_ENV_VARS: &[(&str, &str)] = &[
     // Treat shells as not installed by default so the "Skipped …; rc not found"
     // filter in scan_shell_configs is deterministic across hosts. Tests that need
     // a shell to count as installed (e.g., to assert the Skipped path) set "1".
-    // Nushell uses the historical env-var name `_ENV` (see Shell::is_installed).
+    // One variable per program `Shell::is_installed` looks up.
     ("WORKTRUNK_TEST_BASH_INSTALLED", "0"),
     ("WORKTRUNK_TEST_ZSH_INSTALLED", "0"),
     ("WORKTRUNK_TEST_FISH_INSTALLED", "0"),
-    ("WORKTRUNK_TEST_NUSHELL_ENV", "0"),
+    ("WORKTRUNK_TEST_NU_INSTALLED", "0"),
+    ("WORKTRUNK_TEST_PWSH_INSTALLED", "0"),
     ("WORKTRUNK_TEST_POWERSHELL_INSTALLED", "0"),
     // Disable the process-tree shell walk (see `shell::ancestor_shell`): the
     // real ancestry of a spawned test wt is the test harness → nextest →
@@ -825,6 +828,38 @@ pub fn scrub_git_path_vars(cmd: &mut Command) {
     }
 }
 
+/// Put `dir` first on `cmd`'s `PATH`.
+///
+/// Prepends to the `PATH` already set on `cmd`, so calls stack and a narrowed
+/// `PATH` stays narrowed; otherwise to this process's `PATH`. Keeps the
+/// variable's existing spelling, since Windows matches it case-insensitively
+/// (`Path`).
+pub fn prepend_path(cmd: &mut Command, dir: &Path) {
+    #[cfg(windows)]
+    let is_path = |key: &std::ffi::OsStr| key.eq_ignore_ascii_case("PATH");
+    #[cfg(not(windows))]
+    let is_path = |key: &std::ffi::OsStr| key == "PATH";
+    let (key, base) = match cmd.get_envs().find(|(key, _)| is_path(key)) {
+        Some((key, value)) => (key.to_owned(), value.map(|v| v.to_owned())),
+        None => std::env::vars_os()
+            .find(|(key, _)| is_path(key))
+            .map(|(key, value)| (key, Some(value)))
+            .unwrap_or_else(|| ("PATH".into(), None)),
+    };
+    cmd.env(key, path_with_first(dir, base.as_deref()));
+}
+
+/// `base` as a `PATH` value with `dir` first. Empty entries in `base` are
+/// dropped: Unix reads them as the current directory.
+pub fn path_with_first(dir: &Path, base: Option<&std::ffi::OsStr>) -> std::ffi::OsString {
+    let rest = base
+        .into_iter()
+        .flat_map(std::env::split_paths)
+        .filter(|entry| !entry.as_os_str().is_empty());
+    std::env::join_paths(std::iter::once(dir.to_path_buf()).chain(rest))
+        .expect("test PATH entries contain no separator")
+}
+
 /// Root for every temp directory the test fixtures create: one subdirectory of
 /// the system temp dir rather than hundreds of siblings directly inside it.
 ///
@@ -950,7 +985,14 @@ fn isolated_test_cwd() -> &'static Path {
 ///   `cmd.current_dir(...)`; `repo.wt_command()` does so automatically.
 #[must_use]
 pub fn wt_command() -> Command {
-    let mut cmd = Command::new(wt_bin());
+    command_with_wt_env(wt_bin())
+}
+
+/// `program` with the environment and cwd [`wt_command`] gives `wt` — for a
+/// shell that drives `wt`, or `wt` reached under another name.
+#[must_use]
+pub fn command_with_wt_env(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    let mut cmd = Command::new(program);
     configure_cli_command(&mut cmd);
     cmd.current_dir(isolated_test_cwd());
     cmd
@@ -1076,7 +1118,7 @@ pub fn configure_cli_command(cmd: &mut Command) {
 /// consume it, so the three spellings cannot drift.
 ///
 /// The identity is here rather than in the hermetic floor because the floor
-/// carries only the denial and the two `-c` settings; identity already has
+/// carries only the denial and its `-c` settings; identity already has
 /// this per-command home, and a second copy in the floor could only drift
 /// from it. A harness-built `git` needs one because it commits into repos it
 /// has just created, before `LOCAL_TEST_CONFIG` reaches their local config.
@@ -1244,6 +1286,16 @@ pub fn set_temp_home_env(cmd: &mut Command, home: &Path) {
         // ambient value is all hermeticity needs, and unlike setting one it
         // keeps the variable out of every snapshot's env block.
         "CODEX_HOME",
+        // Copilot CLI resolves its config root from COPILOT_HOME, falling back
+        // to `$HOME/.copilot` — which the temp home already pins.
+        "COPILOT_HOME",
+        // Nushell's `$nu.data-dir` follows XDG_DATA_HOME, falling back to the
+        // platform data dir under `$HOME` (`.local/share` on Linux,
+        // `Library/Application Support` on macOS) — which the temp home
+        // already pins. An ambient
+        // value would send `wt config shell install` to the developer's real
+        // `vendor/autoload/wt.nu`.
+        "XDG_DATA_HOME",
     ] {
         cmd.env_remove(var);
     }
@@ -1310,16 +1362,16 @@ pub struct TestRepo {
     test_approvals_path: PathBuf,
     /// Path to mock bin directory for gh/glab commands
     mock_bin_path: Option<PathBuf>,
+    /// Whether Antigravity CLI (`agy`) should be treated as installed
+    agy_installed: bool,
     /// Whether Claude CLI should be treated as installed
     claude_installed: bool,
     /// Whether Codex CLI should be treated as installed
     codex_installed: bool,
     /// Whether OpenCode CLI should be treated as installed
     opencode_installed: bool,
-    /// Whether Gemini CLI should be treated as installed
-    gemini_installed: bool,
     /// Whether to drop the `WORKTRUNK_TEST_*_INSTALLED` overrides so
-    /// `is_*_available()` exercises its real `which::which` PATH lookup
+    /// `program_installed` exercises its real `which::which` PATH lookup
     detect_clis_via_path: bool,
 }
 
@@ -1502,10 +1554,10 @@ impl TestRepo {
             test_config_path: paths.wt,
             test_approvals_path: paths.approvals,
             mock_bin_path: None,
+            agy_installed: false,
             claude_installed: false,
             codex_installed: false,
             opencode_installed: false,
-            gemini_installed: false,
             detect_clis_via_path: false,
         }
     }
@@ -1523,7 +1575,6 @@ impl TestRepo {
     /// Thin wrapper over [`pty_env_vars`], which documents the layering and is
     /// where a new variable goes. Command-based tests use
     /// [`configure_cli_command`] instead.
-    #[cfg_attr(windows, allow(dead_code))] // Used only by unix PTY tests
     pub fn test_env_vars(&self) -> Vec<(String, String)> {
         pty_env_vars(TestEnvPaths {
             home: self.home_path(),
@@ -1537,7 +1588,6 @@ impl TestRepo {
     /// Writes the shell config line to `.zshrc` in the test home directory.
     /// Call this before tests that need shell integration to appear configured.
     /// The test should also include `SHELL=/bin/zsh` in its env vars.
-    #[cfg_attr(windows, allow(dead_code))] // Used only by unix PTY tests
     pub fn configure_shell_integration(&self) {
         let zshrc_path = self.home_path().join(".zshrc");
         std::fs::write(
@@ -1873,7 +1923,8 @@ impl TestRepo {
     pub fn commit_with_age(&self, message: &str, age_seconds: i64) {
         let commit_time = TEST_EPOCH as i64 - age_seconds;
         // Use ISO 8601 format for consistent behavior across git versions
-        let timestamp = unix_to_iso8601(commit_time);
+        let timestamp = crate::utils::format_timestamp_iso8601_opt(commit_time)
+            .expect("TEST_EPOCH-relative commit time is in range");
 
         // Use file.txt like commit() does - allows multiple commits to the same file
         let file_path = self.root.join("file.txt");
@@ -1904,7 +1955,8 @@ impl TestRepo {
     /// ```
     pub fn commit_staged_with_age(&self, message: &str, age_seconds: i64, dir: &Path) {
         let commit_time = TEST_EPOCH as i64 - age_seconds;
-        let timestamp = unix_to_iso8601(commit_time);
+        let timestamp = crate::utils::format_timestamp_iso8601_opt(commit_time)
+            .expect("TEST_EPOCH-relative commit time is in range");
 
         self.git_command()
             .env("GIT_AUTHOR_DATE", &timestamp)
@@ -2371,49 +2423,56 @@ impl TestRepo {
         .unwrap();
     }
 
-    /// Setup mock `gemini` CLI as installed, listing no extensions
+    /// Setup mock `agy` CLI as installed, listing no plugins
     ///
-    /// Like [`Self::setup_mock_claude_installed`], the mock has to be on
-    /// `PATH` to answer, or the question reaches the developer's own Gemini
-    /// CLI. Call `setup_mock_ci_tools_unauthenticated()` first.
-    pub fn setup_mock_gemini_installed(&mut self) {
-        self.write_gemini_extensions_list(MockResponse::output("[]"));
-        self.gemini_installed = true;
+    /// Call `setup_mock_ci_tools_unauthenticated()` first.
+    pub fn setup_mock_agy_installed(&mut self) {
+        self.write_agy_plugins_list(MockResponse::output("[]"));
+        self.agy_installed = true;
     }
 
-    /// Setup mock `gemini` CLI as installed, listing the worktrunk extension
-    pub fn setup_mock_gemini_with_extension_installed(&mut self) {
-        self.write_gemini_extensions_list(MockResponse::output(
-            Self::GEMINI_EXTENSIONS_WITH_WORKTRUNK,
-        ));
-        self.gemini_installed = true;
+    /// Setup mock `agy` CLI as installed, listing the worktrunk plugin
+    pub fn setup_mock_agy_with_plugin_installed(&mut self) {
+        self.write_agy_plugins_list(MockResponse::output(Self::AGY_PLUGINS_WITH_WORKTRUNK));
+        self.agy_installed = true;
     }
 
-    /// `gemini extensions list -o json` holding the worktrunk extension
-    ///
-    /// Gemini CLI prints a bare array of extension objects carrying the
-    /// `name` the extension was installed under.
-    pub const GEMINI_EXTENSIONS_WITH_WORKTRUNK: &'static str = r#"[{"name":"worktrunk","version":"0.77.0","path":"/extensions/worktrunk","isActive":true}]"#;
-
-    /// Write a `gemini` mock whose only answer is `extensions list -o json`.
-    fn write_gemini_extensions_list(&self, list: MockResponse) {
+    /// Setup mock `agy` CLI with plugin install/uninstall support
+    pub fn setup_mock_agy_with_plugins(&mut self) {
         let mock_bin = self
             .mock_bin_path
             .as_ref()
             .expect("call setup_mock_ci_tools_unauthenticated() first");
-        MockConfig::new("gemini")
-            .command("extensions list", list)
+        MockConfig::new("agy")
+            .command("plugin list", MockResponse::output("[]"))
+            .command("plugin install", MockResponse::exit(0))
+            .command("plugin uninstall", MockResponse::exit(0))
+            .write(mock_bin);
+        self.agy_installed = true;
+    }
+
+    /// `agy plugin list --json` holding the worktrunk plugin.
+    pub const AGY_PLUGINS_WITH_WORKTRUNK: &'static str = r#"[{"name":"worktrunk","enabled":true,"version":"0.1.0","source":"antigravity","path":"/plugins/worktrunk"}]"#;
+
+    /// Write an `agy` mock whose only answer is `plugin list --json`.
+    fn write_agy_plugins_list(&self, list: MockResponse) {
+        let mock_bin = self
+            .mock_bin_path
+            .as_ref()
+            .expect("call setup_mock_ci_tools_unauthenticated() first");
+        MockConfig::new("agy")
+            .command("plugin list", list)
             .write(mock_bin);
     }
 
-    /// Make `claude`, `codex`, `opencode`, `omp`, `pi`, and `gemini` resolvable on `PATH`.
+    /// Make `agy`, `claude`, `codex`, `copilot`, `opencode`, `omp`, and `pi` resolvable on `PATH`.
     ///
     /// The `setup_mock_*_installed` helpers force detection through the
     /// `WORKTRUNK_TEST_*_INSTALLED` env overrides, so the `which::which`
-    /// lookup inside each `is_*_available()` never runs under test. This
+    /// lookup inside `program_installed` never runs under test. This
     /// helper instead drops those overrides and prepends real mock
     /// executables, exercising the production PATH-detection path for all
-    /// six AI CLIs at once. Call `setup_mock_ci_tools_unauthenticated()`
+    /// seven AI CLIs at once. Call `setup_mock_ci_tools_unauthenticated()`
     /// first to create the mock bin directory.
     pub fn setup_mock_clis_on_path(&mut self) {
         let mock_bin = self
@@ -2423,7 +2482,7 @@ impl TestRepo {
         // The mocks answer nothing, so each `--json` listing `wt config show`
         // asks for fails and the section renders its "not installed" hint.
         // What this test covers is the `which::which` detection above it.
-        for cli in ["claude", "codex", "opencode", "omp", "pi", "gemini"] {
+        for cli in ["agy", "claude", "codex", "copilot", "opencode", "omp", "pi"] {
             MockConfig::new(cli).write(mock_bin);
         }
         self.detect_clis_via_path = true;
@@ -3099,27 +3158,12 @@ impl TestRepo {
             // Tell the mock playback where to find config files directly, avoiding PATH search
             cmd.env("WORKTRUNK_TEST_MOCK_CONFIG_DIR", mock_bin);
 
-            // On Windows, env vars are case-insensitive but Rust stores them
-            // case-sensitively. Find the actual PATH variable name to avoid
-            // creating a duplicate with different case.
-            let (path_var_name, current_path) = std::env::vars_os()
-                .find(|(k, _)| k.eq_ignore_ascii_case("PATH"))
-                .map(|(k, v)| (k.to_string_lossy().into_owned(), Some(v)))
-                .unwrap_or(("PATH".to_string(), None));
-
-            let mut paths: Vec<PathBuf> = current_path
-                .as_deref()
-                .map(|p| std::env::split_paths(p).collect())
-                .unwrap_or_default();
-
             // Prepend mock bin to PATH so our mocks are found first
-            paths.insert(0, mock_bin.clone());
-            let new_path = std::env::join_paths(&paths).unwrap();
-            cmd.env(&path_var_name, new_path);
+            prepend_path(cmd, mock_bin);
         }
 
         // AI CLI detection. `setup_mock_clis_on_path()` drops the
-        // `WORKTRUNK_TEST_*_INSTALLED` overrides so `is_*_available()`
+        // `WORKTRUNK_TEST_*_INSTALLED` overrides so `program_installed`
         // exercises its real `which::which` PATH lookup against the mock
         // executables prepended above. Otherwise each override forces
         // detection on for the CLIs whose `setup_mock_*_installed()` ran.
@@ -3128,6 +3172,9 @@ impl TestRepo {
                 cmd.env_remove(var);
             }
         } else {
+            if self.agy_installed {
+                cmd.env("WORKTRUNK_TEST_AGY_INSTALLED", "1");
+            }
             if self.claude_installed {
                 cmd.env("WORKTRUNK_TEST_CLAUDE_INSTALLED", "1");
             }
@@ -3136,9 +3183,6 @@ impl TestRepo {
             }
             if self.opencode_installed {
                 cmd.env("WORKTRUNK_TEST_OPENCODE_INSTALLED", "1");
-            }
-            if self.gemini_installed {
-                cmd.env("WORKTRUNK_TEST_GEMINI_INSTALLED", "1");
             }
         }
     }
@@ -3332,58 +3376,6 @@ pub fn resolve_git_common_dir(worktree_path: &Path) -> PathBuf {
     repo.git_common_dir().to_path_buf()
 }
 
-/// Validates ANSI escape sequences for the specific nested reset pattern that causes color leaks
-///
-/// Checks for the pattern: color code wrapping content that contains its own color codes with resets.
-/// This causes the outer color to leak when the inner reset is encountered.
-///
-/// Example of the leak pattern:
-/// ```text
-/// \x1b[36mOuter text (\x1b[32minner\x1b[0m more)\x1b[0m
-///                             ^^^^ This reset kills the cyan!
-///                                  "more)" appears without cyan
-/// ```
-///
-/// # Example
-/// ```ignore
-/// // Good - no nesting, proper closure
-/// let output = "\x1b[36mtext\x1b[0m (stats)";
-/// assert!(validate_ansi_codes(output).is_empty());
-///
-/// // Bad - nested reset breaks outer style
-/// let output = "\x1b[36mtext (\x1b[32mnested\x1b[0m more)\x1b[0m";
-/// let warnings = validate_ansi_codes(output);
-/// assert!(!warnings.is_empty());
-/// ```
-pub fn validate_ansi_codes(text: &str) -> Vec<String> {
-    let mut warnings = Vec::new();
-
-    // Look for the specific pattern: color + content + color + content + reset + non-whitespace + reset
-    // This indicates an outer style wrapping content with inner styles
-    // We look for actual text (not just whitespace) between resets
-    let nested_pattern = regex::Regex::new(
-        r"(\x1b\[[0-9;]+m)([^\x1b]+)(\x1b\[[0-9;]+m)([^\x1b]*?)(\x1b\[0m)(\s*[^\s\x1b]+)(\x1b\[0m)",
-    )
-    .unwrap();
-
-    for cap in nested_pattern.captures_iter(text) {
-        let content_after_reset = cap[6].trim();
-
-        // Only warn if there's actual content after the inner reset
-        // (not just punctuation or whitespace)
-        if !content_after_reset.is_empty()
-            && content_after_reset.chars().any(|c| c.is_alphanumeric())
-        {
-            warnings.push(format!(
-                "Nested color reset detected: content '{}' appears after inner reset but before outer reset - it will lose the outer color",
-                content_after_reset
-            ));
-        }
-    }
-
-    warnings
-}
-
 // ============================================================================
 // Timing utilities for background command tests
 // ============================================================================
@@ -3398,7 +3390,6 @@ pub struct ExponentialBackoff {
     /// Maximum sleep duration in milliseconds
     pub max_ms: u64,
     /// Total timeout
-    #[cfg_attr(windows, allow(dead_code))] // Used only by unix PTY tests
     pub timeout: std::time::Duration,
 }
 
@@ -3631,63 +3622,49 @@ pub fn wait_for(description: &str, mut check: impl FnMut() -> bool) {
     panic!("Condition not met within {:?}: {}", BG_TIMEOUT, description);
 }
 
-/// Convert Unix timestamp to ISO 8601 format for consistent git date handling
-///
-/// Git interprets `@timestamp` format inconsistently across versions and platforms.
-/// Using ISO 8601 format ensures deterministic commit SHAs across all environments.
-fn unix_to_iso8601(timestamp: i64) -> String {
-    // Calculate date components from Unix timestamp
-    let days_since_epoch = timestamp / 86400;
-    let seconds_in_day = timestamp % 86400;
-
-    let hours = seconds_in_day / 3600;
-    let minutes = (seconds_in_day % 3600) / 60;
-    let seconds = seconds_in_day % 60;
-
-    // Calculate year, month, day from days since Unix epoch (1970-01-01)
-    // Simplified algorithm: account for leap years
-    let mut year = 1970i64;
-    let mut remaining_days = days_since_epoch;
-
-    loop {
-        let days_in_year = if is_leap_year(year) { 366 } else { 365 };
-        if remaining_days < days_in_year {
-            break;
-        }
-        remaining_days -= days_in_year;
-        year += 1;
-    }
-
-    let days_in_months: [i64; 12] = if is_leap_year(year) {
-        [31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
-    } else {
-        [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
-    };
-
-    let mut month = 1;
-    for &days in &days_in_months {
-        if remaining_days < days {
-            break;
-        }
-        remaining_days -= days;
-        month += 1;
-    }
-
-    let day = remaining_days + 1; // Days are 1-indexed
-
-    format!(
-        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
-        year, month, day, hours, minutes, seconds
-    )
-}
-
-fn is_leap_year(year: i64) -> bool {
-    (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn path_entries(cmd: &Command) -> Vec<PathBuf> {
+        let (_, value) = cmd
+            .get_envs()
+            .find(|(key, _)| key.eq_ignore_ascii_case("PATH"))
+            .expect("PATH set");
+        std::env::split_paths(value.expect("PATH not removed")).collect()
+    }
+
+    /// A second prepend keeps the first and a PATH already set on the command,
+    /// rather than rebuilding from this process's PATH.
+    #[test]
+    fn test_prepend_path_stacks_on_the_commands_path() {
+        let base = std::env::join_paths([Path::new("/base")]).unwrap();
+        let mut cmd = Command::new("true");
+        cmd.env("PATH", &base);
+        prepend_path(&mut cmd, Path::new("/first"));
+        prepend_path(&mut cmd, Path::new("/second"));
+        assert_eq!(
+            path_entries(&cmd),
+            [
+                PathBuf::from("/second"),
+                PathBuf::from("/first"),
+                PathBuf::from("/base"),
+            ]
+        );
+    }
+
+    /// Empty entries would put the cwd on PATH; an unset PATH yields `dir`.
+    #[test]
+    fn test_path_with_first_drops_empty_entries() {
+        let sep = if cfg!(windows) { ";" } else { ":" };
+        let base = std::ffi::OsString::from(format!("{sep}/base{sep}"));
+        let joined = path_with_first(Path::new("/dir"), Some(&base));
+        assert_eq!(
+            std::env::split_paths(&joined).collect::<Vec<_>>(),
+            [PathBuf::from("/dir"), PathBuf::from("/base")]
+        );
+        assert_eq!(path_with_first(Path::new("/dir"), None), "/dir");
+    }
 
     /// A harness-built `git` reaches local paths and nothing else, so no test
     /// can make an unbounded connect to whatever host a fixture URL names
@@ -3867,49 +3844,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_unix_to_iso8601() {
-        // 2025-01-01T00:00:00Z
-        assert_eq!(unix_to_iso8601(1735689600), "2025-01-01T00:00:00Z");
-        // 2025-01-02T00:00:00Z (TEST_EPOCH)
-        assert_eq!(unix_to_iso8601(1735776000), "2025-01-02T00:00:00Z");
-        // 2024-12-31T00:00:00Z (one day before 2025-01-01)
-        assert_eq!(unix_to_iso8601(1735603200), "2024-12-31T00:00:00Z");
-        // Unix epoch
-        assert_eq!(unix_to_iso8601(0), "1970-01-01T00:00:00Z");
-        // Leap year: 2024-02-29
-        assert_eq!(unix_to_iso8601(1709164800), "2024-02-29T00:00:00Z");
-    }
-
-    #[test]
-    fn test_validate_ansi_codes_no_leak() {
-        // Good - no nesting
-        let output = "\x1b[36mtext\x1b[0m (stats)";
-        assert!(validate_ansi_codes(output).is_empty());
-
-        // Good - nested but closes properly
-        let output = "\x1b[36mtext\x1b[0m (\x1b[32mnested\x1b[0m)";
-        assert!(validate_ansi_codes(output).is_empty());
-    }
-
-    #[test]
-    fn test_validate_ansi_codes_detects_leak() {
-        // Bad - nested reset breaks outer style
-        let output = "\x1b[36mtext (\x1b[32mnested\x1b[0m more)\x1b[0m";
-        let warnings = validate_ansi_codes(output);
-        assert!(!warnings.is_empty());
-        assert!(warnings[0].contains("more"));
-    }
-
-    #[test]
-    fn test_validate_ansi_codes_ignores_punctuation() {
-        // Punctuation after reset is acceptable (not a leak we care about)
-        let output = "\x1b[36mtext (\x1b[32mnested\x1b[0m)\x1b[0m";
-        let warnings = validate_ansi_codes(output);
-        // Should not warn about ")" since it's just punctuation
-        assert!(warnings.is_empty() || !warnings[0].contains("loses"));
-    }
-
     /// A PTY child is the one transport that inherits nothing, so the floor
     /// is carried by hand — by `configure_pty_command` (the PTY choke point in
     /// `tests/common`, pinned by its own test there) and by this vector, which
@@ -4065,6 +3999,8 @@ mod tests {
         insta::assert_snapshot!(from_env.join("\n"), @r"
         user.useconfigonly=true
         rerere.enabled=false
+        core.excludesfile=/nonexistent/wt/gitignore
+        core.attributesfile=/nonexistent/wt/gitattributes
         ");
 
         // Nothing outside the fixture contributes. The only scopes a resolved
@@ -4092,6 +4028,34 @@ mod tests {
             .run_command(&["log", "-1", "--format=%an <%ae>"])
             .unwrap();
         insta::assert_snapshot!(author.trim(), @"Test User <test@example.com>");
+    }
+
+    /// Git reads these by default, whatever `GIT_CONFIG_GLOBAL` says, so a
+    /// developer who ignores `.worktrees/` everywhere would see other results.
+    #[test]
+    fn git_reads_no_ignore_or_attributes_file_of_the_host() {
+        let repo = TestRepo::with_initial_commit();
+        let home = tempdir().unwrap();
+        std::fs::create_dir(home.path().join("git")).unwrap();
+        std::fs::write(home.path().join("git/ignore"), "new.txt\n").unwrap();
+        std::fs::write(home.path().join("git/attributes"), "*.txt binary\n").unwrap();
+        std::fs::write(repo.path().join("new.txt"), "new").unwrap();
+
+        let run = |args: &[&str]| {
+            let output = configure_git_env(Cmd::new("git"))
+                .env("XDG_CONFIG_HOME", home.path())
+                .args(args.iter().copied())
+                .current_dir(repo.path())
+                .run()
+                .unwrap();
+            String::from_utf8(output.stdout).unwrap()
+        };
+
+        assert_eq!(run(&["status", "--porcelain"]), "?? new.txt\n");
+        assert_eq!(
+            run(&["check-attr", "binary", "new.txt"]),
+            "new.txt: binary: unspecified\n"
+        );
     }
 
     #[test]

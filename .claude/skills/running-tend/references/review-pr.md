@@ -16,7 +16,8 @@ lets `wt remove` delete a branch. Deletions include:
 - `git reset --hard`, `git checkout -f`, `git clean` with `-f` / `-d` / `-x`
 - `rm -rf`, `std::fs::remove_dir_all`, `std::fs::remove_file`
 - shipped automation that runs the above: `plugins/*/hooks/hooks.json`,
-  `hooks/hooks.json`, `plugins/*/hooks/wt.sh`, and skill or alias examples users copy
+  `plugins/*/hooks.json`, `plugins/*/.codex-plugin/plugin.json` (inline hooks),
+  `plugins/*/hooks/wt.sh`, `plugins/*/hooks/wt.cmd`, and skill or alias examples users copy
 
 The hold is for what a user can't get back: a worktree, a repository, a branch,
 uncommitted work, or a file worktrunk writes on their behalf (its own config and
@@ -91,6 +92,30 @@ aliases stay accepted by the loader, but are not advertised anew.
   problem, and ask the author to reuse that rather than add a second copy.
 
 When one of these holds, submit `COMMENT` naming it rather than `APPROVE`.
+
+**Findings that hold the change:**
+
+Each of these holds the change: submit `COMMENT` rather than `APPROVE`, even
+when the case looks rare or the diff is otherwise correct.
+
+- **Cost on every run of a common command.** `wt list statusline` renders on
+  every prompt, and `wt list`, `wt switch`, `wt remove`, and `wt merge` run all
+  day. The finding: a new subprocess or uncached repository scan (a `git` fork,
+  `git submodule foreach`, `list_worktrees()`, a directory walk) that every
+  run of one of these pays, rather than only runs where the state it handles
+  exists. Name the call, which runs pay it, and the gate that would confine
+  it. Before accepting that a path stays cheap, read the condition that guards
+  the new call.
+- **A broken AGENTS.md contract.** The gap between a safety check and the
+  operation it gates, a missing `check_cancelled()` before falling back on a
+  captured child's failure, a bypassed canonical error path, or an error that
+  is dropped or swallowed instead of propagated with context.
+- **A state nobody reaches.** When the fix covers a state found by testing
+  rather than by a user report, find the sequence of ordinary Git or Worktrunk
+  commands that produces it. A command interrupted partway through, or two
+  commands racing on the same repository, counts as such a sequence. If none
+  exists, the new guard, public error variant, or doc prose costs more than the
+  case is worth.
 
 **Duplication search patterns (Rust-specific):**
 

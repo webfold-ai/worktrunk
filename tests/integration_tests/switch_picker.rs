@@ -29,6 +29,7 @@
 use crate::common::mock_commands::{MockConfig, MockResponse, mock_calls};
 use crate::common::{TEST_EPOCH, TestRepo, wt_bin};
 use insta::assert_snapshot;
+use path_slash::PathExt as _;
 use portable_pty::CommandBuilder;
 use rstest::rstest;
 use std::io::Write;
@@ -1249,14 +1250,9 @@ fn forge_mock_env_vars(repo: &TestRepo, mock_bin: &Path) -> Vec<(String, String)
         "WORKTRUNK_TEST_MOCK_CONFIG_DIR".to_string(),
         mock_bin.display().to_string(),
     ));
-    // Prepend mock-bin to PATH using the OS separator (`;` on Windows, `:` on
-    // Unix) — a hardcoded `:` corrupts the PATH on Windows, so the mock
-    // `gh.exe`/`glab.exe` is never found and the `--prs` fetch silently no-ops.
     // `configure_pty_command` sets `PATH` (uppercase), which this entry overrides.
-    let base_path = std::env::var_os("PATH").unwrap_or_default();
-    let mut paths = vec![mock_bin.to_path_buf()];
-    paths.extend(std::env::split_paths(&base_path));
-    let joined = std::env::join_paths(paths).expect("mock-bin joins into PATH");
+    let base_path = std::env::var_os("PATH");
+    let joined = crate::common::path_with_first(mock_bin, base_path.as_deref());
     env_vars.push(("PATH".to_string(), joined.to_string_lossy().into_owned()));
     env_vars
 }
@@ -1284,6 +1280,11 @@ impl Drop for MockReleaseGate {
 /// Browser launchers must receive the selected URL without writing into skim's
 /// terminal. A launcher that starts and fails must not open a second browser.
 /// Linux launchers resolve through PATH; macOS uses absolute /usr/bin/open.
+///
+/// The launchers come from `open::commands`, as wt's own do: on WSL the list
+/// starts with `powershell.exe`, which takes the URL from its environment
+/// rather than argv. So the test mocks whichever programs the list names and
+/// checks the first one received exactly the argv `open::commands` built.
 #[rstest]
 #[case::success(0)]
 #[case::failed_launcher(17)]
@@ -1295,10 +1296,15 @@ fn test_switch_picker_open_url_keeps_launcher_output_out_of_terminal(
     use worktrunk::trace::{TraceEntryKind, TraceResult};
 
     const URL: &str = "https://github.com/owner/test-repo/pull/42";
-    // WSL uses PowerShell's environment transport rather than Unix launcher argv.
-    if open::commands(URL)[0].get_program() != "xdg-open" {
-        return;
-    }
+    let launchers = open::commands(URL);
+    let program =
+        |command: &std::process::Command| command.get_program().to_str().unwrap().to_string();
+    let launcher = program(&launchers[0]);
+    let launcher_args: Vec<&str> = launchers[0]
+        .get_args()
+        .map(|arg| arg.to_str().unwrap())
+        .collect();
+    let fallbacks: Vec<String> = launchers[1..].iter().map(program).collect();
     const STDOUT: &str = "BROWSER_LAUNCHER_STDOUT";
     const STDERR: &str = "BROWSER_LAUNCHER_STDERR";
     repo.run_git(&[
@@ -1318,8 +1324,8 @@ fn test_switch_picker_open_url_keeps_launcher_output_out_of_terminal(
         .command("pr list --head", MockResponse::output("[]"))
         .command("_default", MockResponse::exit(1))
         .write(&mock_bin);
-    for launcher in ["xdg-open", "gio", "gnome-open", "kde-open"] {
-        MockConfig::new(launcher)
+    for name in std::iter::once(&launcher).chain(&fallbacks) {
+        MockConfig::new(name)
             .command(
                 "_default",
                 MockResponse::output(STDOUT)
@@ -1374,7 +1380,7 @@ fn test_switch_picker_open_url_keeps_launcher_output_out_of_terminal(
                             command,
                             result: TraceResult::Completed { success },
                             ..
-                        } if command.contains("xdg-open") && *success == (launcher_exit == 0))
+                        } if command.contains(&launcher) && *success == (launcher_exit == 0))
                 })
             } {
                 completed_at = Some(Instant::now());
@@ -1383,9 +1389,16 @@ fn test_switch_picker_open_url_keeps_launcher_output_out_of_terminal(
         },
     );
     assert_valid_abort_exit_code(abort_and_exit_code(child, writer, rx));
-    assert_eq!(mock_calls(call_log.path(), "xdg-open"), [URL]);
-    for fallback in ["gio", "gnome-open", "kde-open"] {
-        assert!(mock_calls(call_log.path(), fallback).is_empty());
+    // The whole log rather than `mock_calls` lines: WSL's PowerShell script
+    // argument spans several lines of the space-joined log.
+    let launcher_calls =
+        std::fs::read_to_string(call_log.path().join(format!("{launcher}.calls"))).unwrap();
+    assert_eq!(launcher_calls, format!("{}\n", launcher_args.join(" ")));
+    for fallback in &fallbacks {
+        assert!(
+            mock_calls(call_log.path(), fallback).is_empty(),
+            "{fallback}"
+        );
     }
     let terminal_output = String::from_utf8_lossy(&terminal_output);
     assert!(!terminal_output.contains(STDOUT), "{terminal_output}");
@@ -1996,10 +2009,12 @@ fn test_switch_picker_no_cd_switches_without_cd_directive(mut repo: TestRepo) {
 /// before, the picker left `base` unset while pre-flight validation still
 /// accepted the template, so `-x 'echo {{ base }}'` passed validation and then
 /// errored on the undefined value *after* the switch had already landed.
-/// Selecting from the `main` worktree, `{{ base }}` expands to `main`.
+/// Selecting from a `source-branch` worktree, `{{ base }}` expands to
+/// `source-branch` — not the default branch, which the picker also lists.
 #[rstest]
 fn test_switch_picker_execute_base_resolves_to_source(mut repo: TestRepo) {
     repo.run_git(&["remote", "remove", "origin"]);
+    let source_path = repo.add_worktree("source-branch");
     repo.add_worktree("target-branch");
 
     let (cd_path, _guard) = worktrunk::testing::directive_file();
@@ -2010,11 +2025,11 @@ fn test_switch_picker_execute_base_resolves_to_source(mut repo: TestRepo) {
         cd_path.display().to_string(),
     ));
 
-    // Run from the `main` worktree so the captured source branch is `main`.
+    // Run from a non-default worktree so the source and default branches differ.
     let result = exec_in_pty_with_input_expectations(
         wt_bin().to_str().unwrap(),
-        &["switch", "--execute", "echo", "--", "{{ base }}"],
-        repo.root_path(),
+        &["switch", "--execute", "echo", "--", "base={{ base }}"],
+        &source_path,
         &env_vars,
         &[
             // Cursor-navigation select: see test_switch_picker_emits_cd_directive_by_default.
@@ -2032,7 +2047,7 @@ fn test_switch_picker_execute_base_resolves_to_source(mut repo: TestRepo) {
     );
 
     assert!(
-        result.screen().contains("main"),
+        result.screen().contains("base=source-branch"),
         "Screen:\n{}",
         result.screen()
     );
@@ -2093,6 +2108,77 @@ fn test_switch_picker_pre_switch_hook_requires_approval(mut repo: TestRepo) {
         "picker must prompt before running a project pre-switch hook.\nScreen:\n{screen}"
     );
     assert!(!marker.exists(), "a declined pre-switch hook must not run");
+}
+
+/// `wt switch --no-hooks` with no branch skips hooks for the picked worktree,
+/// as `wt switch <branch> --no-hooks` does. The picker previously hardcoded
+/// `verify: true`, so the flag was accepted and then ignored (#5016).
+#[rstest]
+fn test_switch_picker_no_hooks_skips_hooks(mut repo: TestRepo) {
+    repo.run_git(&["remote", "remove", "origin"]);
+    repo.add_worktree("target-branch");
+
+    let marker_dir = worktrunk::testing::tempdir().unwrap();
+    let marker = marker_dir.path().join("pre-switch-ran");
+    repo.write_project_config(&format!(
+        "pre-switch = {:?}\n",
+        format!("touch {}", marker.to_slash_lossy())
+    ));
+
+    let env_vars = repo.test_env_vars();
+    let result = exec_in_pty_with_input_expectations(
+        wt_bin().to_str().unwrap(),
+        &["switch", "--no-hooks"],
+        repo.root_path(),
+        &env_vars,
+        &[("\x1b[B", Some("target-branch")), ("\r", None)],
+    );
+
+    let screen = result.screen();
+    assert_eq!(result.exit_code, 0, "Screen:\n{screen}");
+    assert!(
+        !screen.contains("needs approval"),
+        "--no-hooks must not prompt for hook approval.\nScreen:\n{screen}"
+    );
+    assert!(
+        !marker.exists(),
+        "--no-hooks must not run the pre-switch hook"
+    );
+}
+
+/// The global `--yes` approves the picked worktree's project hooks, as it does
+/// for `wt switch <branch> --yes` (#5016).
+#[rstest]
+fn test_switch_picker_yes_approves_hooks(mut repo: TestRepo) {
+    repo.run_git(&["remote", "remove", "origin"]);
+    repo.add_worktree("target-branch");
+
+    let marker_dir = worktrunk::testing::tempdir().unwrap();
+    let marker = marker_dir.path().join("pre-switch-ran");
+    repo.write_project_config(&format!(
+        "pre-switch = {:?}\n",
+        format!("touch {}", marker.to_slash_lossy())
+    ));
+
+    let env_vars = repo.test_env_vars();
+    let result = exec_in_pty_with_input_expectations(
+        wt_bin().to_str().unwrap(),
+        &["--yes", "switch"],
+        repo.root_path(),
+        &env_vars,
+        &[("\x1b[B", Some("target-branch")), ("\r", None)],
+    );
+
+    let screen = result.screen();
+    assert_eq!(result.exit_code, 0, "Screen:\n{screen}");
+    assert!(
+        !screen.contains("needs approval"),
+        "--yes must not prompt for hook approval.\nScreen:\n{screen}"
+    );
+    assert!(
+        marker.exists(),
+        "--yes must run the approved pre-switch hook"
+    );
 }
 
 /// alt-x lands the cursor on the row that slides up — the *immediate* next row —
@@ -2847,6 +2933,9 @@ fn test_switch_picker_preview_split_follows_terminal_resize(repo: TestRepo) {
         repo.root_path(),
         &env_vars,
     );
+    // The tab header comes from the preview callback, which can paint after
+    // the list frame has already gone quiet, so wait for the header itself.
+    wait_for_stable_with_content(&rx, &mut parser, Some("1: diff"));
     let before = separator_col(parser.screen()).expect("startup split");
 
     const WIDE_COLS: u16 = 200;
@@ -2862,8 +2951,17 @@ fn test_switch_picker_preview_split_follows_terminal_resize(repo: TestRepo) {
         NonZeroU16::new(TERM_ROWS).unwrap(),
         NonZeroU16::new(WIDE_COLS).unwrap(),
     );
-    wait_for_stable(&rx, &mut parser);
-    let after = separator_col(parser.screen()).expect("split after resize");
+    // A quiet screen can still be the pre-resize frame when the resize reaches
+    // the picker late (ConPTY), so keep waiting while the split sits at the
+    // startup column. A split that never moves still fails the assertion below.
+    let deadline = Instant::now() + STABILIZE_TIMEOUT;
+    let after = loop {
+        wait_for_stable(&rx, &mut parser);
+        let col = separator_col(parser.screen()).expect("split after resize");
+        if col != before || Instant::now() >= deadline {
+            break col;
+        }
+    };
     let exit_code = abort_and_exit_code(child, writer, rx);
     assert_valid_abort_exit_code(exit_code);
 

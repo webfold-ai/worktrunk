@@ -20,7 +20,7 @@ export type Row = {
   /** Commits ahead of and behind the default branch. */
   ahead: number
   behind: number
-  /** `^…±`: committed changes since the merge base. */
+  /** `^…±`: lines merging into the default branch would add and delete (the merge-base diff when the merge would conflict). */
   committed: Lines
   /** `@±`: uncommitted changes, untracked files included. */
   uncommitted: Lines
@@ -41,7 +41,6 @@ export type FileDiff = {
 
 /** One worktree's `wt step diff`, or why there is none. */
 export type DiffView = {
-  fetchedAt: number
   files: FileDiff[]
   /** Whether the patch passed what `$.process.run` captures, its last file dropped. */
   isTruncated: boolean

@@ -3,8 +3,10 @@
 //! Commands for managing user config, project config, state, and hints.
 
 mod alias;
+mod antigravity;
 mod approvals;
 mod codex;
+mod copilot;
 mod create;
 mod hints;
 mod omp;
@@ -17,8 +19,12 @@ mod update;
 
 // Re-export public functions
 pub use alias::{handle_alias_dry_run, handle_alias_show};
+pub use antigravity::{
+    handle_antigravity_hook, handle_antigravity_install, handle_antigravity_uninstall,
+};
 pub use approvals::{add_approvals, clear_approvals, list_approvals};
 pub use codex::{handle_codex_install, handle_codex_uninstall};
+pub use copilot::{handle_copilot_install, handle_copilot_uninstall};
 pub use create::handle_config_create;
 pub use hints::{handle_hints_clear, handle_hints_get};
 pub use omp::{handle_omp_install, handle_omp_uninstall};
@@ -129,7 +135,7 @@ fn uninstall_file_plugin(name: &str, target: &std::path::Path, yes: bool) -> any
     Ok(())
 }
 
-/// Run a plugin-CLI command (`claude` / `codex`), surfacing a non-zero exit
+/// Run a plugin-CLI command (`agy` / `claude` / `codex`), surfacing a non-zero exit
 /// as a typed [`worktrunk::git::CommandError`].
 fn run_plugin_cli(program: &str, args: &[&str]) -> anyhow::Result<()> {
     use anyhow::Context;
@@ -183,12 +189,12 @@ fn listing_names(entries: &[serde_json::Value], field: &str, value: &str) -> Opt
 
 /// Run a removal whose goal is that the target is gone.
 ///
-/// `claude plugin uninstall`, and both harnesses' `plugin marketplace remove`,
-/// exit non-zero when the target is not there — the state the removal is
-/// trying to reach — so running `uninstall` twice would otherwise fail with
-/// nothing left to do. Asking `still_present` after the attempt tells that
-/// apart from a removal that genuinely failed, which still surfaces the
-/// harness's own stderr in the gutter.
+/// `claude plugin uninstall`, `agy plugin uninstall`, and the marketplace
+/// `remove` subcommands can exit non-zero when the target is not there — the
+/// state the removal is trying to reach — so running `uninstall` twice would
+/// otherwise fail with nothing left to do. Asking `still_present` after the
+/// attempt tells that apart from a removal that genuinely failed, which still
+/// surfaces the harness's own stderr in the gutter.
 ///
 /// Only a confident `Some(false)` drops the error. `None` — the harness would
 /// not list what it holds, or listed it in a shape this does not recognize —
@@ -220,6 +226,37 @@ mod tests {
 
     use super::create::comment_out_config;
     use super::show::{render_ci_tool_status, warn_unknown_keys};
+
+    // ==================== agent plugin sources ====================
+
+    /// The `worktrunkBin()` block, from its leading comment to the function's
+    /// closing brace. The end is found without its trailing newline, since a
+    /// Windows checkout gives the sources CRLF line endings.
+    fn worktrunk_bin_block(source: &str) -> &str {
+        let start = source
+            .find("// The worktrunk binary, chosen as")
+            .expect("worktrunkBin comment");
+        let len = source[start..].find("\n}").expect("worktrunkBin end") + 2;
+        &source[start..start + len]
+    }
+
+    /// Each plugin installs as a standalone file, so `worktrunkBin()` is copied
+    /// into all three rather than shared (#4698). A fix to one copy has to
+    /// reach the others.
+    #[test]
+    fn test_plugin_worktrunk_bin_copies_match() {
+        let pi = worktrunk_bin_block(include_str!("../../../dev/pi-extension.ts"));
+        assert_eq!(
+            worktrunk_bin_block(include_str!("../../../dev/omp-hook.ts")),
+            pi,
+            "dev/omp-hook.ts and dev/pi-extension.ts differ in worktrunkBin()"
+        );
+        assert_eq!(
+            worktrunk_bin_block(include_str!("../../../dev/opencode-plugin.ts")),
+            pi,
+            "dev/opencode-plugin.ts and dev/pi-extension.ts differ in worktrunkBin()"
+        );
+    }
 
     // ==================== comment_out_config tests ====================
 
@@ -320,7 +357,7 @@ mod tests {
 
     #[test]
     fn test_warn_unknown_keys_nested() {
-        // Nested typos surface as dotted paths — a UX win from round-trip analysis.
+        // Nested typos surface as dotted paths — a UX win from nested unknown-key analysis.
         insta::assert_snapshot!(warn_unknown_keys::<UserConfig>("[merge]\nsquas = true\n"));
     }
 

@@ -25,6 +25,7 @@ const publicRoutes = [
   '/llm-commits/',
   '/merge/',
   '/remove/',
+  '/shell-integration/',
   '/step/',
   '/switch/',
   '/tips-patterns/',
@@ -226,7 +227,7 @@ test('build preserves the public route contract', async () => {
   assert.ok(configToc, 'config page is missing its desktop table of contents');
   assert.equal(
     [...configToc.matchAll(/<a href="#[^"]+"/g)].length,
-    37,
+    38,
     'config table of contents should expose overview and structural section headings only',
   );
   for (const [id, title] of [
@@ -630,7 +631,7 @@ test('short wide tables become labeled records without capturing dense tables', 
     /\bwt-responsive-records\b/,
   );
   assert.doesNotMatch(
-    findTable('/claude-code/', ['Capability', 'Claude Code', 'Codex', 'OpenCode', 'Pi', 'oh-my-pi', 'Gemini CLI']).attributes,
+    findTable('/claude-code/', ['Capability', 'Claude Code', 'Codex', 'Copilot CLI', 'OpenCode', 'Pi', 'oh-my-pi', 'Antigravity']).attributes,
     /\bwt-responsive-records\b/,
   );
   assert.doesNotMatch(

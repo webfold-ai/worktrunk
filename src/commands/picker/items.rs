@@ -16,7 +16,7 @@ use dashmap::DashMap;
 use ratatui::style::{Color, Modifier};
 use ratatui::text::{Line, Span};
 use skim::prelude::*;
-use worktrunk::git::Repository;
+use worktrunk::git::{Repository, select_comparison_base};
 use worktrunk::styling::{HINT_SYMBOL, INFO_SYMBOL, WARNING_SYMBOL, visual_width};
 
 use super::super::list::ci_status::{PrRef, PrStatus, ReviewState};
@@ -37,16 +37,12 @@ use super::preview_orchestrator::{PreviewDemand, SpawnGeneration};
 /// codes — converts them itself. Rows are single lines; spans from any parsed
 /// lines are flattened into one. A parse failure falls back to the raw text.
 ///
-/// An `\x1b[0m` reset in the source ANSI parses to explicit `Reset` colors,
-/// which would override skim's line-level row style, so both are cleared to
-/// `None`:
-///
-/// - `bg`: the rows are foreground-only, and an explicit `Reset` would leave
-///   the selected row's gray highlight (`current_bg`) full of holes.
-/// - `fg`: an explicit `Reset` draws the terminal's default foreground instead
-///   of the selected row's `current:237`. A branch-only row's dim `/ ` gutter
-///   ends in `\x1b[0m`, so its branch name rendered light-on-light under the
-///   selection on dark themes. Off-cursor, `None` and `Reset` look the same.
+/// Resets in the source ANSI (`\x1b[0m`, `\x1b[39m`) parse to unset colors
+/// rather than the terminal default, so a span after one takes skim's
+/// line-level row style — the selected row's `current:237` foreground rather
+/// than a light-on-light default on dark themes. Backgrounds are cleared too:
+/// the rows are foreground-only, and a span background would leave holes in the
+/// selected row's gray highlight (`current_bg`).
 pub(super) fn ansi_to_line(s: &str) -> Line<'static> {
     match s.into_text() {
         Ok(text) => Line::from(
@@ -55,9 +51,6 @@ pub(super) fn ansi_to_line(s: &str) -> Line<'static> {
                 .flat_map(|line| line.spans)
                 .map(|mut span| {
                     span.style.bg = None;
-                    if span.style.fg == Some(Color::Reset) {
-                        span.style.fg = None;
-                    }
                     span
                 })
                 .collect::<Vec<Span<'static>>>(),
@@ -1633,14 +1626,12 @@ impl PickerRow {
         let reset = Reset;
 
         let upstream_ref = format!("{branch}@{{u}}");
-        let Ok(upstream_sha_raw) =
-            repo.run_command(&["rev-parse", "--verify", "--end-of-options", &upstream_ref])
-        else {
+        let Ok(upstream_sha) = repo.rev_parse_commit(&upstream_ref) else {
             return cformat!(
                 "{INFO_SYMBOL}{reset} <bold>{branch}</>{reset} has no upstream tracking branch\n"
             );
         };
-        let upstream_sha = upstream_sha_raw.trim();
+        let upstream_sha = upstream_sha.as_str();
 
         // Same sharing rule as the branch diff: the entry is keyed by SHAs
         // only, so every branch-named headline renders here from the cached
@@ -1812,44 +1803,40 @@ impl PickerRow {
         // Calculate how many log lines fit in preview (height minus header)
         let log_limit = height.saturating_sub(HEADER_LINES).max(1);
         let reset = Reset;
-        let Some(default_branch) = repo.default_branch() else {
-            return (
-                cformat!("{INFO_SYMBOL}{reset} <bold>{branch}</>{reset} has no commits\n"),
-                false,
-            );
-        };
 
-        // merge-base / rev-list run on every call — they're how the
-        // dim/bright split tracks main's current position. See the cache
-        // entry docstring for why we keep this off the SHA-keyed disk cache.
-        //
-        // Don't pre-resolve `default_branch` to a SHA from the local-branch
-        // inventory here. Its `commit_sha` is a snapshot at first scan (see
-        // `Repository::local_branches`) — feeding the snapshot into a
-        // merge-base call would freeze the dim/bright styling at the SHA
-        // main pointed at when the picker started, instead of the current
-        // SHA. The
-        // `log_cache_dim_split_tracks_main_advance` test pins this
-        // contract. `Repository::merge_base` is safe here: it re-resolves
-        // ref names through an uncached `git rev-parse` before hitting its
-        // SHA-keyed cache.
+        // The dim/bright split uses the same base as the committed tab: the
+        // default branch, or its upstream when the local ref lags it. That
+        // tab's memoized base (`Repository::branch_diff_spec`) holds the SHA
+        // from when the picker started, so read the refs here on every call
+        // to track the base's current position. See the cache entry docstring
+        // for why the split stays off the SHA-keyed disk cache.
         //
         // Error handling note: this code runs in an interactive preview
         // pane. Silent fallbacks beat disruptive errors during navigation;
         // the preview is supplementary, users can still select worktrees
         // even if a probe fails.
-        let Ok(merge_base) = repo.merge_base(&default_branch, head) else {
+        let default_branch = repo.default_branch();
+        let refs = default_branch
+            .as_deref()
+            .and_then(|name| repo.capture_branch_refs(&[name]).ok());
+        let targets = refs
+            .as_ref()
+            .and_then(|refs| repo.integration_targets(refs));
+        let Some(merge_base) = select_comparison_base(targets.as_ref(), default_branch.as_deref())
+            .and_then(|base| repo.resolve_through(refs.as_ref(), base).ok())
+            .and_then(|base_sha| repo.merge_base(&base_sha, head).ok())
+        else {
             return (
                 cformat!("{INFO_SYMBOL}{reset} <bold>{branch}</>{reset} has no commits\n"),
                 false,
             );
         };
-        let is_default_branch = branch == default_branch;
+        let is_default_branch = default_branch.as_deref() == Some(branch);
         let log_limit_str = log_limit.to_string();
 
         // Get commits after merge-base (for dimming logic)
         // These are commits reachable from HEAD but not from merge-base, shown bright.
-        // Commits before merge-base (shared with default branch) are shown dimmed.
+        // Commits before merge-base (shared with the base) are shown dimmed.
         // Bounded to log_limit since we only need to check displayed commits.
         let unique_commits: Option<HashSet<String>> = if is_default_branch {
             // On default branch: no dimming (None means show everything bright)
@@ -3156,6 +3143,26 @@ mod tests {
         (t, repo)
     }
 
+    /// Local main lags its upstream, `origin-main`, by "upstream commit", and
+    /// `feature` adds "feature commit" on top of the upstream tip.
+    fn repo_with_lagging_main() -> (worktrunk::testing::TestRepo, Repository) {
+        let (t, repo) = repo_with_main();
+        repo.run_command(&["branch", "origin-main"]).unwrap();
+        repo.run_command(&["checkout", "origin-main"]).unwrap();
+        std::fs::write(t.path().join("upstream.txt"), "from upstream\n").unwrap();
+        repo.run_command(&["add", "upstream.txt"]).unwrap();
+        repo.run_command(&["commit", "-m", "upstream commit"])
+            .unwrap();
+        repo.run_command(&["checkout", "-b", "feature"]).unwrap();
+        std::fs::write(t.path().join("feature.txt"), "feature work\n").unwrap();
+        repo.run_command(&["add", "feature.txt"]).unwrap();
+        repo.run_command(&["commit", "-m", "feature commit"])
+            .unwrap();
+        repo.run_command(&["branch", "--set-upstream-to=origin-main", "main"])
+            .unwrap();
+        (t, repo)
+    }
+
     fn item_at(repo: &Repository, branch: &str) -> ListItem {
         let head = repo
             .run_command(&["rev-parse", branch])
@@ -3344,23 +3351,7 @@ mod tests {
         // When the local default lags its upstream, the pane must diff against
         // the upstream tip (the comparison base), not the stale local default —
         // otherwise it shows upstream commits as this branch's own changes.
-        let (t, repo) = repo_with_main();
-        // origin-main: one commit ahead of main, with main's tracking ref
-        // pointed at it so local main lags by that commit.
-        repo.run_command(&["branch", "origin-main"]).unwrap();
-        repo.run_command(&["checkout", "origin-main"]).unwrap();
-        std::fs::write(t.path().join("upstream.txt"), "from upstream\n").unwrap();
-        repo.run_command(&["add", "upstream.txt"]).unwrap();
-        repo.run_command(&["commit", "-m", "upstream commit"])
-            .unwrap();
-        // feature branches off the upstream tip and adds its own commit.
-        repo.run_command(&["checkout", "-b", "feature"]).unwrap();
-        std::fs::write(t.path().join("feature.txt"), "feature work\n").unwrap();
-        repo.run_command(&["add", "feature.txt"]).unwrap();
-        repo.run_command(&["commit", "-m", "feature commit"])
-            .unwrap();
-        repo.run_command(&["branch", "--set-upstream-to=origin-main", "main"])
-            .unwrap();
+        let (_t, repo) = repo_with_lagging_main();
         let item = item_at(&repo, "feature");
         let output = PickerRow::compute_branch_diff_preview(&repo, &item, 80);
         assert!(
@@ -3378,22 +3369,9 @@ mod tests {
         // Priming the comparison base from the collector's already-captured
         // snapshot must seed the same upstream-aware base the lazy path would
         // resolve, so the preview pane reuses that scan instead of capturing
-        // its own. Same upstream-aware setup as the test above: local main
-        // lags origin-main, so the base is origin-main, not the stale local.
-        let (t, repo) = repo_with_main();
-        repo.run_command(&["branch", "origin-main"]).unwrap();
-        repo.run_command(&["checkout", "origin-main"]).unwrap();
-        std::fs::write(t.path().join("upstream.txt"), "from upstream\n").unwrap();
-        repo.run_command(&["add", "upstream.txt"]).unwrap();
-        repo.run_command(&["commit", "-m", "upstream commit"])
-            .unwrap();
-        repo.run_command(&["checkout", "-b", "feature"]).unwrap();
-        std::fs::write(t.path().join("feature.txt"), "feature work\n").unwrap();
-        repo.run_command(&["add", "feature.txt"]).unwrap();
-        repo.run_command(&["commit", "-m", "feature commit"])
-            .unwrap();
-        repo.run_command(&["branch", "--set-upstream-to=origin-main", "main"])
-            .unwrap();
+        // its own. Local main lags origin-main, so the base is origin-main,
+        // not the stale local.
+        let (_t, repo) = repo_with_lagging_main();
 
         let head = repo
             .run_command(&["rev-parse", "refs/heads/feature"])
@@ -3590,6 +3568,31 @@ mod tests {
             subject_line.contains("\x1b[1;32m"),
             "orphan commit should be bright, got: {subject_line:?}"
         );
+    }
+
+    #[test]
+    fn log_dims_upstream_commits_when_local_main_lags() {
+        // The split must use the upstream tip, as the committed tab does;
+        // against the stale local main, the upstream commit shows bright, as
+        // the branch's own.
+        let (_t, repo) = repo_with_lagging_main();
+        let item = item_at(&repo, "feature");
+        let is_bright = |subject: &str| {
+            let output = PickerRow::compute_log_preview(&repo, &item, 80, 24).0;
+            output
+                .lines()
+                .find(|l| l.contains(subject))
+                .unwrap_or_else(|| panic!("log should list {subject:?}, got: {output:?}"))
+                // Git's yellow hash, which dimming strips.
+                .contains("\x1b[33m")
+        };
+        assert!(is_bright("feature commit"));
+        assert!(!is_bright("upstream commit"));
+
+        // The split follows the upstream as it moves, on the same `Repository`.
+        repo.run_command(&["branch", "-f", "origin-main", "feature"])
+            .unwrap();
+        assert!(!is_bright("feature commit"));
     }
 
     #[test]

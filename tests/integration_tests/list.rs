@@ -140,14 +140,11 @@ exec {real_git} "$@"
     )
     .unwrap();
     std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let mut path = vec![bin_dir];
-    path.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
-
-    let output = repo
-        .wt_command()
+    let mut cmd = repo.wt_command();
+    crate::common::prepend_path(&mut cmd, &bin_dir);
+    let output = cmd
         .current_dir(&l1)
         .arg("list")
-        .env("PATH", std::env::join_paths(path).unwrap())
         .env("GIT_DIR", l1_git_dir)
         .output()
         .unwrap();
@@ -174,32 +171,48 @@ exec {real_git} "$@"
     }
 }
 
+/// The previous worktree (the target of `wt switch -`) renders like any other
+/// worktree in the table and is flagged `previous` in JSON.
 ///
 /// Simulates realistic usage by running switch commands from the correct worktree directories.
 #[rstest]
 fn test_list_previous_worktree_gutter(mut repo: TestRepo) {
-    repo.add_worktree("feature");
+    let feature_path = repo.add_worktree("feature");
 
-    let feature_path = repo.root_path().parent().unwrap().join(format!(
-        "{}.feature",
-        repo.root_path().file_name().unwrap().to_str().unwrap()
-    ));
+    let switch = |branch: &str, cwd: &std::path::Path| {
+        let output = repo
+            .wt_command()
+            .args(["switch", branch])
+            .current_dir(cwd)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "wt switch {branch} failed:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    // From main, switch to feature (history: current=feature, previous=main)
+    switch("feature", repo.root_path());
+    // From feature, switch back to main (history: current=main, previous=feature)
+    switch("main", &feature_path);
 
-    // Step 1: From main, switch to feature (history: current=feature, previous=main)
-    let mut cmd = wt_command();
-    repo.configure_wt_cmd(&mut cmd);
-    cmd.args(["switch", "feature"])
-        .current_dir(repo.root_path());
-    cmd.output().unwrap();
+    let output = repo
+        .wt_command()
+        .args(["list", "--format=json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let previous: Vec<&str> = json["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item["worktree"]["previous"] == true)
+        .map(|item| item["branch"].as_str().unwrap())
+        .collect();
+    assert_eq!(previous, ["feature"]);
 
-    // Step 2: From feature, switch back to main (history: current=main, previous=feature)
-    let mut cmd = wt_command();
-    repo.configure_wt_cmd(&mut cmd);
-    cmd.args(["switch", "main"]).current_dir(&feature_path);
-    cmd.output().unwrap();
-
-    // List shows previous worktree with `+` (same as regular worktrees).
-    // The previous worktree is the target of `wt switch -`.
     assert_cmd_snapshot!(list_snapshots::command(&repo, repo.root_path()));
 }
 
@@ -425,7 +438,7 @@ fn test_list_rotates_status_explanations() {
 
     let summary = " 1 worktree, 1 with changes";
     let first = format!("{summary}  (? untracked files)");
-    let second = format!("{summary}  (^ main worktree)");
+    let second = format!("{summary}  (^ primary worktree)");
     assert_eq!(footer("58"), first);
     let cache_after_first = std::fs::read(&cache).unwrap();
     assert_eq!(footer("36"), summary);
@@ -512,7 +525,6 @@ fn test_list_many_worktrees_with_varied_stats(mut repo: TestRepo) {
 
     repo.add_worktree("very-long-branch-name-here");
 
-    // Add some with files to create diff stats
     repo.add_worktree("with-changes");
 
     assert_cmd_snapshot!(list_snapshots::command(&repo, repo.root_path()));
@@ -525,7 +537,7 @@ fn test_list_many_worktrees_with_varied_stats(mut repo: TestRepo) {
 fn test_list_json_with_metadata(mut repo: TestRepo) {
     repo.write_test_config("[list]\njson-schema = 1\n");
 
-    // Create worktree with detached head
+    // Create a plain worktree (on its branch, despite the name)
     repo.add_worktree("feature-detached");
 
     // Create locked worktree
@@ -553,6 +565,204 @@ fn test_list_json_schema_2_envelope(mut repo: TestRepo) {
         cmd.arg("--format=json");
         cmd
     });
+}
+
+/// `--minimal` lists the same rows, in the same order and with the same
+/// identity, as an ordinary listing, and omits everything the skipped tasks
+/// would have produced. Inherited config that would otherwise fetch CI and
+/// generate summaries doesn't bring them back.
+#[rstest]
+fn test_list_json_minimal_keeps_identity(mut repo: TestRepo) {
+    repo.add_worktree("feature");
+    let detached = repo.add_worktree("detached");
+    repo.git_command()
+        .current_dir(&detached)
+        .args(["switch", "--detach"])
+        .run()
+        .unwrap();
+    repo.add_worktree("locked");
+    repo.lock_worktree("locked", Some("Testing"));
+    std::fs::write(repo.root_path().join("dirty.txt"), "dirty").unwrap();
+
+    let list = |extra: &[&str]| {
+        let output = repo
+            .wt_command()
+            .args(["list", "--format=json", "--branches"])
+            .args(extra)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
+    };
+    let skipped = [
+        "default_branch",
+        "upstream",
+        "marker",
+        "pr",
+        "checks",
+        "summary",
+    ];
+    let skipped_worktree = ["modified_at", "operation", "changes"];
+    let identity = |envelope: &serde_json::Value| -> Vec<serde_json::Value> {
+        envelope["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| {
+                let mut item = item.clone();
+                let object = item.as_object_mut().unwrap();
+                object.remove("display");
+                for key in skipped {
+                    object.remove(key);
+                }
+                if let Some(worktree) = object.get_mut("worktree") {
+                    for key in skipped_worktree {
+                        worktree.as_object_mut().unwrap().remove(key);
+                    }
+                }
+                item
+            })
+            .collect()
+    };
+
+    let ordinary = list(&[]);
+    repo.write_test_config(
+        r#"
+[list]
+full = true
+summary = true
+
+[commit.generation]
+command = "echo unused"
+"#,
+    );
+    let minimal = list(&["--minimal"]);
+
+    assert_eq!(
+        minimal["collected"],
+        serde_json::json!({"minimal": true, "ci": false, "summary": false})
+    );
+    assert_eq!(identity(&minimal), identity(&ordinary));
+    let items = minimal["items"].as_array().unwrap();
+    assert!(items.iter().any(|item| item["branch"].is_null()));
+    for item in items {
+        for key in skipped {
+            assert!(item.get(key).is_none(), "{key} in {item}");
+        }
+        if let Some(worktree) = item.get("worktree") {
+            for key in skipped_worktree {
+                assert!(worktree.get(key).is_none(), "{key} in {item}");
+            }
+        }
+    }
+}
+
+#[rstest]
+fn test_list_minimal_table(mut repo: TestRepo) {
+    repo.add_worktree("feature");
+
+    assert_cmd_snapshot!({
+        let mut cmd = list_snapshots::command(&repo, repo.root_path());
+        cmd.arg("--minimal");
+        cmd
+    });
+}
+
+#[rstest]
+fn test_list_batches_shared_comparisons_once(repo: TestRepo) {
+    use worktrunk::trace::{TraceEntryKind, parse_lines};
+
+    let main = repo.git_output(&["rev-parse", "main"]);
+    for n in 0..9 {
+        let name = format!("topic{n}");
+        let tip = repo.git_output(&["commit-tree", "main^{tree}", "-p", "main", "-m", &name]);
+        repo.run_git(&["update-ref", &format!("refs/heads/{name}"), &tip]);
+        repo.run_git(&["branch", "--set-upstream-to=main", &name]);
+    }
+    let output = repo
+        .wt_command()
+        .args(["-vv", "list", "--branches", "--format=json"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let trace = std::fs::read_to_string(repo.root_path().join(".git/wt/logs/trace.jsonl")).unwrap();
+    let walks: Vec<_> = parse_lines(&trace)
+        .into_iter()
+        .filter_map(|entry| match entry.kind {
+            TraceEntryKind::Command { command, .. } if command.contains("%(ahead-behind:") => {
+                Some(command)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(walks.len(), 1, "{walks:?}");
+    assert!(walks[0].contains(&main));
+}
+
+/// `--minimal` runs none of the per-worktree probes, nor the post-skeleton
+/// ref snapshot and priming that only those probes consume.
+#[rstest]
+fn test_list_minimal_skips_probes(mut repo: TestRepo) {
+    use worktrunk::trace::{TraceEntryKind, emit::DIAGNOSTIC_CONTEXT, parse_lines};
+
+    repo.add_worktree("feature");
+    let commands = |extra: &[&str]| -> Vec<String> {
+        let output = repo
+            .wt_command()
+            .args(["-vv", "list", "--format=json"])
+            .args(extra)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let trace = std::fs::read_to_string(repo.root_path().join(".git/wt/logs/trace.jsonl"))
+            .expect("-vv should write trace.jsonl");
+        parse_lines(&trace)
+            .into_iter()
+            .filter(|entry| entry.context.as_deref() != Some(DIAGNOSTIC_CONTEXT))
+            .filter_map(|entry| match entry.kind {
+                TraceEntryKind::Command { command, .. } => Some(command),
+                _ => None,
+            })
+            .collect()
+    };
+    let probes = |commands: &[String]| -> Vec<String> {
+        commands
+            .iter()
+            .filter(|command| {
+                command.split_whitespace().any(|arg| {
+                    matches!(arg, "status" | "merge-base" | "rev-list" | "merge-tree")
+                        || arg.starts_with("diff-")
+                        || arg.starts_with("fsmonitor")
+                        || arg == "refs/remotes/"
+                })
+            })
+            .cloned()
+            .collect()
+    };
+
+    // Control: an ordinary listing runs the probes.
+    assert!(!probes(&commands(&[])).is_empty());
+
+    let minimal = commands(&["--minimal"]);
+    assert!(
+        minimal
+            .iter()
+            .any(|command| command.contains("worktree list")),
+        "{minimal:?}"
+    );
+    assert_eq!(probes(&minimal), Vec::<String>::new());
 }
 
 #[rstest]
@@ -724,66 +934,6 @@ fn test_list_json_repo_url_from_ssh_remote(repo: TestRepo) {
     );
 }
 
-/// The checkout's remote supplies its web host, while project-scoped forge
-/// settings can independently name an API endpoint.
-#[rstest]
-#[case::default_schema("", "/repo/forge")]
-#[case::schema_one("[list]\njson-schema = 1\n", "/0/repo")]
-fn test_list_json_forge_api_host(repo: TestRepo, #[case] schema: &str, #[case] forge_path: &str) {
-    let list = || {
-        let output = repo
-            .wt_command()
-            .args(["list", "--format=json"])
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-        json.pointer(forge_path).cloned()
-    };
-    let user_override = r#"[projects."git.company.example/team/app".forge]
-hostname = "user-api.example"
-"#;
-    repo.run_git(&[
-        "remote",
-        "set-url",
-        "origin",
-        "git@git.company.example:team/app.git",
-    ]);
-    for (user, project_host, expected) in [
-        ("", None, None),
-        (user_override, None, Some("user-api.example")),
-        (
-            user_override,
-            Some("api.company.example"),
-            Some("api.company.example"),
-        ),
-        (
-            user_override,
-            Some("git.company.example"),
-            Some("git.company.example"),
-        ),
-    ] {
-        repo.write_test_config(&format!("{schema}{user}"));
-        let mut project = String::from("[forge]\nplatform = \"gitea\"\n");
-        if let Some(host) = project_host {
-            project.push_str(&format!("hostname = \"{host}\"\n"));
-        }
-        repo.write_project_config(&project);
-        let forge = list().expect("primary remote has forge metadata");
-        assert_eq!(forge["host"], "git.company.example");
-        assert_eq!(
-            forge.get("api_host"),
-            expected.map(serde_json::Value::from).as_ref()
-        );
-    }
-    repo.run_git(&["remote", "remove", "origin"]);
-    assert!(list().is_none());
-}
-
 /// A self-hosted instance names its forge however it likes — its own label, a
 /// hyphenated one, inside a word, or a single-label SSH alias — and the
 /// provider follows the name with no config. The statusline stays silent.
@@ -869,30 +1019,27 @@ fn test_list_json_configured_azure_generic_remote_is_unknown(repo: TestRepo) {
     );
 }
 
-/// This tests the merge commit scenario where content matches main even with different commit history.
+/// A branch whose tree equals main's, reached through different commits,
+/// is integrated by `trees_match`.
 #[rstest]
-fn test_list_json_tree_matches_main_after_merge(mut repo: TestRepo) {
+fn test_list_json_tree_matches_main(mut repo: TestRepo) {
     // Create feature branch with a worktree
-    let feature_path = repo.add_worktree_with_commit(
+    repo.add_worktree_with_commit(
         "feature-merged",
         "feature.txt",
         "feature content",
         "Feature commit",
     );
 
-    // Make the same commit on main (so trees will match after merge)
+    // Make an independent commit with the same content on main
     std::fs::write(repo.root_path().join("feature.txt"), "feature content").unwrap();
     repo.run_git(&["add", "."]);
     repo.run_git(&["commit", "-m", "Same content on main"]);
 
-    // Merge main into feature (creates merge commit, but tree matches main)
-    repo.run_git_in(
-        &feature_path,
-        &["merge", "main", "-m", "Merge main into feature"],
-    );
-
-    // Now feature-merged is ahead of main (has merge commit) but tree content matches main
-    // JSON output should show branch_op_state: "TreesMatch" with ahead > 0
+    // feature-merged is neither main's commit nor its ancestor, and it adds
+    // feature.txt beyond the merge-base, so the cheaper integration checks
+    // miss. Its tree matches main's, so JSON reports
+    // integration `"reason": "trees_match"`.
     assert_cmd_snapshot!({
         let mut cmd = list_snapshots::command(&repo, repo.root_path());
         cmd.arg("--format=json");
@@ -1361,13 +1508,8 @@ fn test_list_with_upstream_tracking(mut repo: TestRepo) {
 
     // Run list --branches --full to show all columns including Remote
     assert_cmd_snapshot!("with_upstream_tracking", {
-        let mut cmd = wt_command();
-        repo.configure_wt_cmd(&mut cmd);
-        repo.configure_mock_commands(&mut cmd);
-        cmd.arg("list")
-            .arg("--branches")
-            .arg("--full")
-            .current_dir(repo.root_path());
+        let mut cmd = repo.wt_command();
+        cmd.args(["list", "--branches", "--full"]);
         cmd
     });
 }
@@ -3280,6 +3422,10 @@ fn test_list_first_output_writes_buffered_stdout(mut repo: TestRepo) {
 // ============================================================================
 // Task DAG Mode Tests
 // ============================================================================
+//
+// insta_cmd pipes stdout, so `--progressive` resolves to buffered rendering
+// here. These cover the parallel task collection; progressive rendering itself
+// is tested on a PTY in list_progressive.rs.
 
 #[rstest]
 fn test_list_task_dag_full_with_diffs(mut repo: TestRepo) {
@@ -3342,32 +3488,6 @@ fn test_list_task_dag_with_locked_worktree(mut repo: TestRepo) {
 
     assert_cmd_snapshot!({
         let mut cmd = list_snapshots::command(&repo, repo.root_path());
-        cmd.arg("--progressive");
-        cmd
-    });
-}
-
-#[rstest]
-fn test_list_task_dag_detached_head(repo: TestRepo) {
-    repo.detach_head();
-
-    assert_cmd_snapshot!({
-        let mut cmd = list_snapshots::command(&repo, repo.root_path());
-        cmd.arg("--progressive");
-        cmd
-    });
-}
-
-#[rstest]
-fn test_list_task_dag_ordering_stability(mut repo: TestRepo) {
-    // Test that task_dag mode produces same ordering as buffered mode
-    // Regression test for progressive rendering order instability
-    let current_path = setup_timestamped_worktrees(&mut repo);
-
-    // Run from feature-current worktree
-    // Expected order: main, feature-current, then by timestamp: feature-newest, feature-middle, feature-oldest
-    assert_cmd_snapshot!("task_dag_ordering_stability", {
-        let mut cmd = list_snapshots::command(&repo, &current_path);
         cmd.arg("--progressive");
         cmd
     });
@@ -3516,9 +3636,10 @@ fn test_list_status_column_padding_with_emoji(mut repo: TestRepo) {
 
 #[rstest]
 fn test_list_maximum_working_tree_symbols(mut repo: TestRepo) {
-    // Test that all 5 working tree symbols can appear simultaneously:
-    // ? (untracked), ! (modified), + (staged), » (renamed), ✘ (deleted)
-    // This verifies the maximum width of the working_tree position (5 chars)
+    // Make all five kinds of working tree change at once: untracked,
+    // modified, staged, renamed and deleted. The table's working tree position
+    // renders only + (staged), ! (modified) and ? (untracked); renames (») and
+    // deletions (✘) appear only in JSON, so this pins the position at 3 chars.
 
     let feature = repo.add_worktree("feature");
 
@@ -3541,21 +3662,22 @@ fn test_list_maximum_working_tree_symbols(mut repo: TestRepo) {
     std::fs::write(feature.join("file-b.txt"), "staged changes").unwrap();
     repo.run_git_in(&feature, &["add", "file-b.txt"]);
 
-    // 4. Rename a file and stage it (»)
+    // 4. Rename a file and stage it
     repo.run_git_in(&feature, &["mv", "file-c.txt", "renamed-c.txt"]);
 
-    // 5. Delete a file in index (✘)
+    // 5. Delete a file in index
     repo.run_git_in(&feature, &["rm", "file-d.txt"]);
 
-    // Result should show: ?!+»✘
+    // Result should show: +!?
     assert_cmd_snapshot!(list_snapshots::command(&repo, repo.root_path()));
 }
 
 #[rstest]
 fn test_list_maximum_status_with_git_operation(mut repo: TestRepo) {
-    // Test maximum status symbols including an in-progress git operation:
-    // ?!+ (working_tree) + = (conflicts) + ↻ (operation) + ↕ (diverged) + ⊠ (locked) + 🤖 (user marker)
-    // This pushes the Status column to ~10-11 chars of actual content
+    // Test maximum status symbols with a conflicted rebase in progress. The
+    // worktree state position shows one symbol by priority, so ✘ (conflicts)
+    // hides ↻ (operation) and ⊞ (locked); ✗ (would conflict) likewise takes
+    // the main state position over ↕ (diverged).
 
     // Create initial commit with a file that will conflict
     std::fs::write(
@@ -3614,13 +3736,13 @@ fn test_list_maximum_status_with_git_operation(mut repo: TestRepo) {
     std::fs::write(feature.join("new-staged.txt"), "staged during rebase").unwrap();
     repo.run_git_in(&feature, &["add", "new-staged.txt"]);
 
-    // Lock the worktree (⊠)
+    // Lock the worktree (⊞, hidden behind ✘)
     repo.run_git(&["worktree", "lock", feature.to_str().unwrap()]);
 
     // Set user marker emoji (🤖)
     repo.set_marker("feature", "🤖");
 
-    // Result should show: ?!+ (working_tree) + = (conflicts) + ↻ (rebase) + ↕ (diverged) + ⊠ (locked) + 🤖 (user marker)
+    // Result should show: +!? (working tree) ✘ (conflicts) ✗ (would conflict) 🤖 (user marker)
     // Use --full to enable conflict detection
     assert_cmd_snapshot!("maximum_status_with_git_operation", {
         let mut cmd = list_snapshots::command(&repo, repo.root_path());
@@ -3631,9 +3753,9 @@ fn test_list_maximum_status_with_git_operation(mut repo: TestRepo) {
 
 #[rstest]
 fn test_list_maximum_status_symbols(mut repo: TestRepo) {
-    // Test the maximum status symbols possible:
-    // ?!+»✘ (5) + ⚠ (1) + ⊠ (1) + ↕ (1) + ⇅ (1) + 🤖 (2) = 11 chars
-    // Missing: ✖ (actual conflicts), ↻ (git operation - can't have with divergence), ◇ (bare), ⚠ (prunable)
+    // Test the maximum status symbols possible without a git operation:
+    // +!? (3) + ⊞ (1) + ✗ (1) + ⇅ (1) + 🤖 (2) = 8 chars
+    // ✗ (would conflict) takes the main state position over ↕ (diverged).
 
     // Create initial commit on main with shared files
     std::fs::write(repo.root_path().join("shared.txt"), "original").unwrap();
@@ -3726,7 +3848,7 @@ fn test_list_maximum_status_symbols(mut repo: TestRepo) {
     repo.run_git(&["add", "."]);
     repo.run_git(&["commit", "-m", "Main advances"]);
 
-    // Add all 5 working tree symbol types (without rebase, so we keep divergence)
+    // Add all five kinds of working tree change (without rebase, so we keep divergence)
     // 1. Untracked (?)
     std::fs::write(feature.join("untracked.txt"), "untracked").unwrap();
 
@@ -3737,19 +3859,19 @@ fn test_list_maximum_status_symbols(mut repo: TestRepo) {
     std::fs::write(feature.join("new-staged.txt"), "staged content").unwrap();
     repo.run_git_in(&feature, &["add", "new-staged.txt"]);
 
-    // 4. Renamed (»)
+    // 4. Renamed (JSON only)
     repo.run_git_in(&feature, &["mv", "file-c.txt", "renamed-c.txt"]);
 
-    // 5. Deleted (✘)
+    // 5. Deleted (JSON only)
     repo.run_git_in(&feature, &["rm", "file-d.txt"]);
 
-    // Lock the worktree (⊠)
+    // Lock the worktree (⊞)
     repo.run_git(&["worktree", "lock", feature.to_str().unwrap()]);
 
     // Set user marker emoji (🤖)
     repo.set_marker("feature", "🤖");
 
-    // Result should show 11 chars: ?!+»✘=⊠↕⇅🤖
+    // Result should show: +!?⊞✗⇅🤖
     assert_cmd_snapshot!("maximum_status_symbols", {
         let mut cmd = list_snapshots::command(&repo, repo.root_path());
         cmd.arg("--full");
@@ -4491,6 +4613,54 @@ fn test_list_unborn_worktree_no_task_failures(repo: TestRepo) {
     );
 }
 
+/// The unborn-worktree handling above, in a SHA-256 repository, where git
+/// reports the unborn HEAD as 64 zeros rather than the SHA-1 null OID.
+#[test]
+fn test_list_unborn_worktree_in_sha256_repo() {
+    let repo = TestRepo::init_repo(&[
+        "init",
+        "--quiet",
+        "--initial-branch=main",
+        "--object-format=sha256",
+    ]);
+    repo.commit("initial");
+    let orphan_path = repo.root_path().parent().unwrap().join("repo.orphan");
+    repo.run_git(&[
+        "worktree",
+        "add",
+        "--orphan",
+        "-b",
+        "orphan",
+        orphan_path.to_str().unwrap(),
+    ]);
+    std::fs::write(orphan_path.join("untracked.txt"), "content\n").unwrap();
+
+    let output = repo
+        .wt_command()
+        .args(["list", "--format=json"])
+        .current_dir(repo.root_path())
+        .output()
+        .unwrap();
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "wt list failed; stderr:\n{stderr}");
+    assert!(
+        stderr.is_empty(),
+        "wt list should not run commands against the null OID; stderr:\n{stderr}"
+    );
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let orphan = json["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["branch"] == "orphan")
+        .expect("orphan row");
+    assert!(
+        orphan["head"].is_null(),
+        "unborn HEAD has no commit: {orphan}"
+    );
+}
+
 /// A corrupt (present but unreadable) commit object still fails the whole
 /// `git log --no-walk` batch — `--ignore-missing` only skips absent objects —
 /// so `wt list` reports the batch failure instead of leaving every row's
@@ -4773,6 +4943,71 @@ fn test_list_integrated_when_squash_merged_on_remote_with_local_diverged(
     assert_eq!(
         feature["main_state"], "integrated",
         "main_state must be \"integrated\" — instead got entry: {feature}"
+    );
+}
+
+/// `^…±` measures what merging would add, so a squash-merged branch reports
+/// no changes — agreeing with the `⊂` beside it — even after the default
+/// branch moves on. The three-dot diff from the merge-base (which a squash
+/// merge doesn't move) would report the branch's full `+2`. A branch that
+/// hasn't been merged still reports its own additions. (#3842)
+#[rstest]
+fn test_list_branch_diff_is_empty_for_squash_merged_branch(repo: TestRepo) {
+    repo.write_test_config("[list]\njson-schema = 1\n");
+
+    std::fs::write(repo.root_path().join("f.txt"), "a\nb\nc\n").unwrap();
+    std::fs::write(repo.root_path().join("other.txt"), "x\n").unwrap();
+    repo.run_git(&["add", "-A"]);
+    repo.run_git(&["commit", "-m", "base"]);
+
+    repo.run_git(&["checkout", "-b", "squashed"]);
+    std::fs::write(repo.root_path().join("f.txt"), "a\nb\nc\nd\ne\n").unwrap();
+    repo.run_git(&["add", "-A"]);
+    repo.run_git(&["commit", "-m", "squashed adds lines"]);
+    repo.run_git(&["checkout", "main"]);
+    repo.run_git(&["merge", "--squash", "squashed"]);
+    repo.run_git(&["add", "-A"]);
+    repo.run_git(&["commit", "-m", "Squash merge squashed"]);
+    // Unrelated main work, so the trees no longer match exactly and the
+    // integration probe has to go through merge-tree.
+    std::fs::write(repo.root_path().join("other.txt"), "x\ny\n").unwrap();
+    repo.run_git(&["add", "-A"]);
+    repo.run_git(&["commit", "-m", "unrelated main work"]);
+
+    repo.run_git(&["checkout", "-b", "unmerged"]);
+    std::fs::write(repo.root_path().join("new.txt"), "1\n2\n3\n").unwrap();
+    repo.run_git(&["add", "-A"]);
+    repo.run_git(&["commit", "-m", "unmerged adds a file"]);
+    repo.run_git(&["checkout", "main"]);
+
+    let output = repo
+        .wt_command()
+        .args(["list", "--branches", "--format=json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "wt list should succeed");
+    let json: Vec<serde_json::Value> = serde_json::from_slice(&output.stdout).unwrap();
+    let row = |name: &str| {
+        json.iter()
+            .find(|w| w["branch"] == name)
+            .unwrap_or_else(|| panic!("{name} row should be present"))
+            .clone()
+    };
+
+    let squashed = row("squashed");
+    assert_eq!(squashed["main_state"], "integrated", "entry: {squashed}");
+    assert_eq!(squashed["main"]["ahead"], 1, "entry: {squashed}");
+    assert_eq!(
+        squashed["main"]["diff"],
+        serde_json::json!({"added": 0, "deleted": 0}),
+        "a squash-merged branch would add nothing: {squashed}"
+    );
+
+    let unmerged = row("unmerged");
+    assert_eq!(
+        unmerged["main"]["diff"],
+        serde_json::json!({"added": 3, "deleted": 0}),
+        "entry: {unmerged}"
     );
 }
 

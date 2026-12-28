@@ -36,20 +36,20 @@ fn is_tool_available(platform: ForgeKind) -> bool {
 }
 
 /// Whether the platform's CLI holds a login for the branch's forge host
-/// (cached). A host that can't be resolved, or a check that can't finish,
-/// counts as logged in, leaving the failure on display.
+/// (cached). A host that can't be resolved counts as logged in, leaving the
+/// failure on display.
 fn is_logged_in(platform: ForgeKind, repo: &Repository, branch: &CiBranchName) -> bool {
     // A `gh` call without a login never reaches here: the backend reads its
     // exit code, which follows SSH host aliases where a check by host can't.
     if platform == ForgeKind::GitHub {
         return true;
     }
-    let Some(host) = auth_host(repo, branch_remote_url(repo, branch)) else {
+    let Some(host) = auth_host(branch_remote_url(repo, branch)) else {
         return true;
     };
     *LOGGED_IN
         .entry((platform, host.clone()))
-        .or_insert_with(|| remote_ref::is_authed_for(platform, &host).unwrap_or(true))
+        .or_insert_with(|| remote_ref::is_authed_for(platform, &host))
 }
 
 /// Detect CI status from a PR/MR.
@@ -87,12 +87,13 @@ fn may_head_pr(repo: &Repository, branch: &CiBranchName) -> bool {
     if branch.is_remote() {
         return true;
     }
-    let handle = repo.branch(&branch.name);
-    if handle.remotes().map_or(true, |r| !r.is_empty()) {
+    let remotes = repo.branch(&branch.name).remotes();
+    if remotes.map_or(true, |r| !r.is_empty()) {
         return true;
     }
     // Where `git push` sends it, as `branch_remote_url` resolves it.
-    let push_remote = handle.push_remote().or_else(|| repo.primary_remote().ok());
+    let push_remote = branch.local.as_ref().and_then(|b| b.push_remote.clone());
+    let push_remote = push_remote.or_else(|| repo.primary_remote().ok());
     !push_remote.is_some_and(|remote| repo.fetch_tracks_branch(&remote, &branch.name))
 }
 

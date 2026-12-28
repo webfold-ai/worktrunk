@@ -48,8 +48,9 @@ fn git_path_from_file(bytes: &[u8]) -> std::io::Result<PathBuf> {
 mod ci_platform;
 mod diff;
 mod error;
+mod error_class;
 pub(crate) use error::error_chain_message;
-pub mod fsmonitor;
+pub mod merge_tree_probe;
 mod parse;
 #[cfg(unix)]
 pub mod reap;
@@ -81,8 +82,16 @@ use crate::sync::Semaphore;
 use std::sync::LazyLock;
 static HEAVY_OPS_SEMAPHORE: LazyLock<Semaphore> = LazyLock::new(|| Semaphore::new(4));
 
-/// The null OID returned by git when no commits exist (e.g., `git rev-parse HEAD` on an unborn branch).
+/// The SHA-1 null OID, which git reports as HEAD for an unborn branch.
+///
+/// A SHA-256 repository reports 64 zeros instead, so test a reported OID with
+/// [`is_null_oid`] rather than comparing against this constant.
 pub const NULL_OID: &str = "0000000000000000000000000000000000000000";
+
+/// Whether `oid` is git's null OID in either object format (40 or 64 zeros).
+pub fn is_null_oid(oid: &str) -> bool {
+    matches!(oid.len(), 40 | 64) && oid.bytes().all(|b| b == b'0')
+}
 
 /// Whether `dir` is itself a git directory — a bare repository, or the `.git`
 /// directory of a non-bare one.
@@ -113,14 +122,15 @@ pub use error::{
     // distinct from their short single-line `Display`
     Diagnostic,
     // Extension methods on `anyhow::Error` (render_diagnostic,
-    // display_message, exit_code, interrupt_signal). Bring into scope
+    // display_message, interrupt_signal, cancellation_signal, class,
+    // exit_status). Bring into scope
     // to call them via method syntax.
     ErrorExt,
     // Structured command failure info
     FailedCommand,
     // Typed error enum
     GitError,
-    // Special-handling error enum
+    // Hook failure carrying a hint for the user
     HookErrorWithHint,
     // Platform-specific reference type (PR vs MR)
     RefType,
@@ -137,6 +147,7 @@ pub use error::{
     // Render a single error via Diagnostic if it implements one
     try_render_diagnostic,
 };
+pub use error_class::{ErrorCategory, ErrorClass, ErrorCode};
 pub use parse::{parse_porcelain_z, parse_untracked_files, porcelain_entries_z};
 pub use recover::{current_or_recover, cwd_removed_hint};
 pub use remove::{
@@ -333,8 +344,13 @@ pub fn compute_integration_lazy(
 ) -> anyhow::Result<IntegrationSignals> {
     let mut signals = IntegrationSignals::default();
 
-    let branch_sha = resolve_via_snapshot(repo, snapshot, branch)?;
-    let target_sha = resolve_via_snapshot(repo, snapshot, target)?;
+    // The verdict licenses deleting `refs/heads/<branch>`, so read that ref: a
+    // branch literally named `refs/heads/foo` resolves by name to branch `foo`.
+    let branch_sha = match snapshot.local_branch(branch) {
+        Some(local) => local.commit_sha.clone(),
+        None => repo.resolve_through(Some(snapshot), branch)?,
+    };
+    let target_sha = repo.resolve_through(Some(snapshot), target)?;
 
     // Priority 1: Same commit
     signals.is_same_commit = Some(branch_sha == target_sha);
@@ -369,24 +385,6 @@ pub fn compute_integration_lazy(
     signals.is_patch_id_match = Some(probe.is_patch_id_match);
 
     Ok(signals)
-}
-
-/// Resolve a ref name through the snapshot, falling back to an uncached
-/// `git rev-parse` for refs the snapshot doesn't carry (HEAD, raw SHAs,
-/// tags, transient rebase commits). Used by [`compute_integration_lazy`]
-/// at the boundary into SHA-keyed integration probes.
-fn resolve_via_snapshot(
-    repo: &Repository,
-    snapshot: &RefSnapshot,
-    name: &str,
-) -> anyhow::Result<String> {
-    if let Some(sha) = snapshot.resolve(name) {
-        return Ok(sha.to_string());
-    }
-    Ok(repo
-        .run_command(&["rev-parse", "--verify", "--end-of-options", name])?
-        .trim()
-        .to_string())
 }
 
 /// Category of branch for completion display
@@ -432,7 +430,9 @@ pub struct LocalBranch {
     pub upstream_remote: Option<String>,
     /// Where this branch pushes, from `%(push:remotename)`: a remote name, or a
     /// URL when `branch.<name>.pushRemote` is one (`gh pr checkout` sets that
-    /// for a fork's PR). `None` when no push remote is configured.
+    /// for a fork's PR). Git resolves `pushRemote` → `remote.pushDefault` → the
+    /// tracking remote, as `git push` does; unlike `@{push}`, the field doesn't
+    /// fail on a URL. `None` when no push remote is configured.
     pub push_remote: Option<String>,
 }
 
@@ -907,7 +907,7 @@ impl WorktreeInfo {
     ///
     /// Unborn branches (no commits yet) have the null OID as their HEAD.
     pub fn has_commits(&self) -> bool {
-        self.head != NULL_OID
+        !is_null_oid(&self.head)
     }
 
     /// Returns the worktree directory name.

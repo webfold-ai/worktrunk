@@ -139,7 +139,6 @@
 //! ```text
 //! collect() thread                         rayon workers
 //! ────────────────                         ─────────────
-//! redirect_objects_for_observation
 //! J1 rayon::scope ───────────────────────┬─ list_worktrees        [cell]  worktree list --porcelain
 //!    (global pool; body = spawns only)   │     └─ finalize_worktrees:     rev-parse --git-dir × detached
 //!                                        │        (run_concurrently: children only, no pool wait)
@@ -159,18 +158,17 @@
 //!          then spawn preview precompute onto COLLECT_POOL (first row: every mode;
 //!          branch-only rows: default mode), then maybe_spawn_comments (its job
 //!          resolves the forge, which may fork `git remote get-url`)
+//! redirect_objects_for_observation         first temp dir of the process: sweep the system temp dir
 //! J2 rayon::scope ───────────────────────┬─ switch_previous
 //!    (global pool)                       ├─ inventory_snapshot    J1's branch inventories
 //!                                        │     for-each-ref refs/remotes/ unless J1 ran it
-//!                                        │     + ahead-behind/ cache reads; cold: %(ahead-behind) walk
-//!                                        ├─ prime_upstream_ahead_behind_cache
-//!                                        │     cold: one %(ahead-behind) walk per upstream
+//!                                        │     prime_ahead_behind for rendered comparisons
 //!                                        └─ prime_worktree_path_caches
 //!                                              canonicalize + read .git × worktrees
 //!                                              └─ spawn start_fsmonitor_daemon_at × worktrees
 //!                                                    socket connect; fork `start` on a miss
 //!    join ◄──────────────────────────────┘ (waits for the slowest)
-//! integration_targets, prime_comparison_base, is_previous, commit fields    CPU
+//! is_previous, commit fields               CPU
 //! generate + sort work items               CPU
 //! std::thread ─► J3 COLLECT_POOL.install(par_bridge) ── work items in queue order,
 //!                                                      each: git subprocess(es) → tx.send
@@ -182,9 +180,7 @@
 //! the commit-details fork, row building, and (picker) the CI-cache reads run
 //! one after another on the collect thread. Nothing between the skeleton and
 //! J3 overlaps with the task pool either: the pool opens only after J2 joins.
-//! The snapshot reuses J1's inventories, so on a warm ahead-behind cache it
-//! forks at most the `refs/remotes/` scan J1 skipped (none in the picker,
-//! whose prelude already ran it); cold, it adds an `%(ahead-behind)` walk.
+//! The snapshot reuses J1's inventories, scanning remotes only if needed.
 //!
 //! ### Picker prelude
 //!
@@ -342,7 +338,7 @@
 //!
 //! | Directory | Module | Key | Staleness |
 //! |-----------|--------|-----|-----------|
-//! | `merge-tree-conflicts/` | `git::repository::sha_cache` | `{sha1}-{sha2}.json` (sorted) | Never — content-addressed |
+//! | `merge-tree/` | `git::repository::sha_cache` | `{target_sha}-{branch_sha}.json` | Never — content-addressed |
 //! | `merge-add-probe/` | `git::repository::sha_cache` | `{branch_sha}-{target_sha}.json` | Never — content-addressed |
 //! | `is-ancestor/` | `git::repository::sha_cache` | `{base_sha}-{head_sha}.json` | Never — content-addressed |
 //! | `has-added-changes/` | `git::repository::sha_cache` | `{branch_sha}-{target_sha}.json` | Never — content-addressed |
@@ -355,7 +351,7 @@
 //! ### Key schemes
 //!
 //! - **SHA-pair**: pure function of two commit SHAs. Never stale, no TTL, no invalidation.
-//!   Used by all `sha_cache` kinds (merge-tree conflicts, merge-add probes, ancestry
+//!   Used by all `sha_cache` kinds (merge-tree outcomes, merge-add probes, ancestry
 //!   checks, file-change probes, diff stats, ahead/behind counts, merge-base).
 //! - **Branch + TTL + HEAD**: external mutable state (CI API, remote refs). TTL bounds
 //!   staleness; the HEAD check invalidates early when the branch moves.
@@ -369,13 +365,13 @@
 //!
 //! | Task | Cache |
 //! |------|-------|
-//! | `MergeTreeConflicts` | `sha_cache` (merge-tree-conflicts) |
-//! | `WorkingTreeConflicts` | `sha_cache` (merge-tree-conflicts, tree-SHA keyed) |
-//! | `WouldMergeAdd` | `sha_cache` (merge-add-probe) |
+//! | `MergeTreeConflicts` | `sha_cache` (merge-tree) |
+//! | `WorkingTreeConflicts` | `sha_cache` (merge-tree, tree-SHA keyed) |
+//! | `WouldMergeAdd` | `sha_cache` (merge-add-probe, then merge-tree) |
 //! | `IsAncestor` | `sha_cache` (is-ancestor) |
 //! | `HasFileChanges` | `sha_cache` (has-added-changes) |
-//! | `BranchDiff` | `sha_cache` (diff-stats, skipped when sparse checkout is active) |
-//! | `AheadBehind`, `Upstream` | `sha_cache` (ahead-behind for counts, merge-base for the orphan check); on a cold cache both columns are pre-filled from `for-each-ref %(ahead-behind:SHA)` walks — one against the default branch (`^↕`, in `RefSnapshot::capture_ahead_behind`) and one per unique upstream SHA (`Remote⇅`, in `Repository::prime_upstream_ahead_behind_cache`) |
+//! | `BranchDiff` | `sha_cache` (merge-tree; diff-stats for the three-dot fallback on a conflicting merge; both skipped when sparse checkout is active) |
+//! | `AheadBehind`, `Upstream` | One SHA cache for both columns, primed from scheduled comparisons. |
 //! | `CiStatus` | `ci_status::cache` |
 //! | `SummaryGenerate` | `summary` |
 //!
@@ -584,14 +580,7 @@ pub struct CollectOptions {
 
     /// Captured ref state for this list invocation.
     ///
-    /// Built once during the pre-skeleton phase (or during single-item
-    /// population) and shared (cheaply, behind `Arc`) into every task.
-    /// Tasks resolve target ref names to commit SHAs through this snapshot,
-    /// then call the `_by_sha` variants of cached methods, so every task
-    /// reads the same point-in-time ref state. The full list path may include
-    /// batched ahead/behind data; single-item callers intentionally use a
-    /// plain ref snapshot and let per-row tasks fall back to per-pair
-    /// queries. `None` when capture failed (degraded mode).
+    /// All tasks resolve refs against these tips. On failure they query Git directly.
     pub snapshot: Option<std::sync::Arc<worktrunk::git::RefSnapshot>>,
 
     /// Whether this invocation needs per-file mtimes (schema 2 JSON's
@@ -740,6 +729,7 @@ pub enum ShowConfig {
         cli_branches: bool,
         cli_remotes: bool,
         cli_full: bool,
+        cli_minimal: bool,
     },
 }
 
@@ -938,12 +928,6 @@ pub fn collect(
     render_target: RenderTarget,
     needs_mtime: bool,
 ) -> anyhow::Result<Option<super::model::ListData>> {
-    // `wt list`'s merge and conflict probes write ephemeral Git objects
-    // (`write-tree`, `commit-tree`, `merge-tree --write-tree`) that nothing
-    // references. Redirect them into a temporary object database so they leave
-    // no unreachable objects behind and still work in a read-only checkout.
-    let redirected = repo.redirect_objects_for_observation()?;
-    let repo = &redirected;
     let show_progress = matches!(render_target, RenderTarget::Table { progressive: true });
     let render_table = matches!(render_target, RenderTarget::Table { .. });
     worktrunk::trace::instant("List collect started");
@@ -1026,49 +1010,61 @@ pub fn collect(
     let url_template = url_template_cell.into_inner().flatten();
 
     // Resolve show flags: merge CLI overrides with config (warmed in parallel phase)
-    let (show_branches, show_remotes, show_full, collect_deadline, list_width, progressive_handler) =
-        match show_config {
-            ShowConfig::Resolved {
+    let (
+        show_branches,
+        show_remotes,
+        show_full,
+        minimal,
+        collect_deadline,
+        list_width,
+        progressive_handler,
+    ) = match show_config {
+        ShowConfig::Resolved {
+            show_branches,
+            show_remotes,
+            collect_deadline,
+            list_width,
+            progressive_handler,
+        } => (
+            show_branches,
+            show_remotes,
+            // Picker is the only `Resolved` caller and fetches every field for
+            // its preview tabs regardless of which columns render.
+            true,
+            false,
+            collect_deadline,
+            list_width,
+            progressive_handler,
+        ),
+        ShowConfig::DeferredToParallel {
+            cli_branches,
+            cli_remotes,
+            cli_full,
+            cli_minimal,
+        } => {
+            let config = repo.config();
+            let show_branches = cli_branches || config.list.branches();
+            let show_remotes = cli_remotes || config.list.remotes();
+            // `--minimal` outranks an inherited `[list] full`; clap rejects it
+            // beside `--full`.
+            let show_full = !cli_minimal && (cli_full || config.list.full());
+            // Resolve the collect budget from merged config (--full disables it)
+            let collect_deadline = if show_full {
+                None
+            } else {
+                config.list.timeout().map(|d| std::time::Instant::now() + d)
+            };
+            (
                 show_branches,
                 show_remotes,
+                show_full,
+                cli_minimal,
                 collect_deadline,
-                list_width,
-                progressive_handler,
-            } => (
-                show_branches,
-                show_remotes,
-                // Picker is the only `Resolved` caller and fetches every field for
-                // its preview tabs regardless of which columns render.
-                true,
-                collect_deadline,
-                list_width,
-                progressive_handler,
-            ),
-            ShowConfig::DeferredToParallel {
-                cli_branches,
-                cli_remotes,
-                cli_full,
-            } => {
-                let config = repo.config();
-                let show_branches = cli_branches || config.list.branches();
-                let show_remotes = cli_remotes || config.list.remotes();
-                let show_full = cli_full || config.list.full();
-                // Resolve the collect budget from merged config (--full disables it)
-                let collect_deadline = if show_full {
-                    None
-                } else {
-                    config.list.timeout().map(|d| std::time::Instant::now() + d)
-                };
-                (
-                    show_branches,
-                    show_remotes,
-                    show_full,
-                    collect_deadline,
-                    None,
-                    None,
-                )
-            }
-        };
+                None,
+                None,
+            )
+        }
+    };
 
     // The picker (`wt switch`) drives a skim TUI that owns the terminal while
     // collect runs on a background thread. Any stderr write from collect
@@ -1146,7 +1142,7 @@ pub fn collect(
 
     // When the persisted default doesn't resolve, drop it for downstream
     // tasks. Tasks that resolve against it (ahead-behind,
-    // merge-tree-conflicts, etc.) would otherwise emit a cascade of "ambiguous
+    // merge-tree, etc.) would otherwise emit a cascade of "ambiguous
     // argument" errors; passing `None` here preserves the old None-returns
     // silent-skip behavior that callers already handle for repos with no
     // default branch. This follows the missing value, not the warning: a repo
@@ -1232,7 +1228,7 @@ pub fn collect(
                 .iter()
                 .map(|branch| branch.commit_sha.as_str()),
         )
-        .filter(|sha| *sha != worktrunk::git::NULL_OID)
+        .filter(|sha| !worktrunk::git::is_null_oid(sha))
         .collect();
     let commit_details_map = match repo.commit_details_many(&all_shas) {
         Ok(map) => {
@@ -1450,7 +1446,10 @@ pub fn collect(
     };
     // The picker runs `collect` with a handler and no table render; JSON is the
     // remaining handler-less non-table shape.
-    let tasks = if progressive_handler.is_some() {
+    let tasks = if minimal {
+        // `--minimal`: the inventory alone, whatever the columns or config ask.
+        std::collections::HashSet::new()
+    } else if progressive_handler.is_some() {
         // Picker: the full set plus the selection's forced-on columns (a no-op
         // when nothing is selected).
         let mut tasks = full_plan();
@@ -1466,6 +1465,7 @@ pub fn collect(
     // Which gated fact families the plan requested — recorded on `ListData`
     // so JSON output can distinguish "not requested" from "undetermined".
     let collected = super::model::Collected {
+        minimal,
         ci: tasks.contains(&TaskKind::CiStatus),
         summary: tasks.contains(&TaskKind::SummaryGenerate),
     };
@@ -1670,6 +1670,15 @@ pub fn collect(
     // These operations run in parallel using rayon::scope with single-level parallelism.
     // See module docs for the timing diagram.
 
+    // `wt list`'s merge and conflict probes write ephemeral Git objects
+    // (`write-tree`, `commit-tree`, `merge-tree --write-tree`) that nothing
+    // references. Redirect them into a temporary object database so they leave
+    // no unreachable objects behind and still work in a read-only checkout.
+    // Nothing before the skeleton writes objects, and creating the database
+    // sweeps the system temp directory.
+    let redirected = repo.redirect_objects_for_observation()?;
+    let repo = &redirected;
+
     // Collect worktree paths for fsmonitor starts (macOS only, fast, no git commands).
     // Git's builtin fsmonitor has race conditions under parallel load - pre-starting
     // daemons before parallel operations avoids hangs.
@@ -1690,71 +1699,16 @@ pub fn collect(
     // See: https://gitlab.com/gitlab-org/git/-/merge_requests/148 (scalar's fsmonitor workaround)
     // See: https://github.com/jj-vcs/jj/issues/6440 (jj hit same fsmonitor issue)
     let previous_branch_cell: OnceCell<Option<String>> = OnceCell::new();
-    let snapshot_cell: OnceCell<Option<std::sync::Arc<worktrunk::git::RefSnapshot>>> =
-        OnceCell::new();
-
     rayon::scope(|s| {
         // Previous branch lookup (for gutter symbol)
         s.spawn(|_| {
             let _ = previous_branch_cell.set(repo.switch_previous());
         });
 
-        // Build the ref snapshot from the branch inventories (J1 scanned the
-        // locals, and the remotes when rows show them), so tasks resolve
-        // refs to the same SHAs the rows were built from. When
-        // default_branch is known and the per-base ahead-behind cache
-        // doesn't already cover the branches, add one `for-each-ref
-        // %(ahead-behind:BASE)` walk (scoped to the cold subset; warm runs
-        // do neither).
-        //
-        // TODO(ahead-behind-pool): the `%(ahead-behind)` walk that runs
-        // here on a cold cache is serial — it blocks this scope, and the
-        // big task pool can't open until it returns. Nothing downstream of
-        // work-item generation actually needs the ahead/behind *counts*
-        // (only the per-row ahead/behind task reads them, and it has a
-        // per-SHA fallback) — work-item generation needs only the ref
-        // SHAs from the inventories. So the walk could become a single
-        // work item in the pool, overlapping the other ~N workers, instead
-        // of a serial prelude. That needs an inter-task dependency (the
-        // per-row tasks would wait on it, or it would emit their results
-        // directly) — the work-item model has none today.
-        s.spawn(|_| {
-            let snap = repo
-                .inventory_snapshot(default_branch.as_deref())
-                .ok()
-                .map(std::sync::Arc::new);
-            let _ = snapshot_cell.set(snap);
-        });
-
-        // Prime the `ahead-behind/` SHA-cache for the `Remote⇅` column,
-        // pairing each local branch with its configured upstream. Mirrors
-        // the `^↕` priming inside `inventory_snapshot`, but
-        // per-upstream-group instead of single-base: one serial
-        // `for-each-ref %(ahead-behind:UPSTREAM_SHA)` walk per unique
-        // upstream that's both cold and above the same threshold. It reads
-        // the same inventories as the snapshot, so it runs beside it.
-        //
-        // Scope to branches that will actually render an Upstream-task
-        // row: with `--branches` that's every local; without it that's
-        // just the worktree-attached subset. Otherwise plain `wt list` on a
-        // repo with many stale tracking branches would block the worker
-        // pool on a serial batch for rows nobody sees.
-        s.spawn(|_| {
-            if let (Ok(all_locals), Ok(remotes)) = (repo.local_branches(), repo.remote_branches()) {
-                let filtered_locals: Vec<LocalBranch>;
-                let candidates: &[LocalBranch] = if show_branches {
-                    all_locals
-                } else {
-                    filtered_locals = all_locals
-                        .iter()
-                        .filter(|b| worktree_branches.contains(b.name.as_str()))
-                        .cloned()
-                        .collect();
-                    &filtered_locals
-                };
-                repo.prime_upstream_ahead_behind_cache(candidates, remotes);
-            }
-        });
+        // Identity-only columns need no ref or worktree preparation.
+        if options.tasks.is_empty() {
+            return;
+        }
 
         // Seed root/git-dir for every worktree from the list we already
         // fetched, so the per-worktree tasks don't each fork `git rev-parse
@@ -1774,36 +1728,35 @@ pub fn collect(
                 });
             }
         });
+        // Use the same upstream-aware base for batching and for the column.
+        // Keep the snapshot and the Git walks parallel with worktree setup.
+        let Ok(snapshot) = repo.inventory_snapshot() else {
+            return;
+        };
+        repo.prime_comparison_base(&snapshot);
+        options.integration_targets = default_branch
+            .as_ref()
+            .and_then(|_| repo.integration_targets(&snapshot));
+        let base = worktrunk::git::select_comparison_base(
+            options.integration_targets.as_ref(),
+            default_branch.as_deref(),
+        )
+        .filter(|_| options.tasks.contains(&TaskKind::AheadBehind));
+        let tracking = options.tasks.contains(&TaskKind::Upstream);
+        repo.prime_ahead_behind(all_items.iter().flat_map(|item| {
+            let upstream = item
+                .branch()
+                .filter(|_| tracking)
+                .and_then(|b| snapshot.upstream_of(b));
+            base.into_iter().chain(upstream).filter_map(|target| {
+                let name = item.branch_ref().full_ref()?;
+                Some((snapshot.resolve(target)?, name, snapshot.resolve(name)?))
+            })
+        }));
+        options.snapshot = Some(Arc::new(snapshot));
     });
 
-    // Extract results from cells
     let previous_branch = previous_branch_cell.into_inner().flatten();
-    let snapshot = snapshot_cell.into_inner().flatten();
-
-    // Resolve integration targets from the snapshot. Same OR semantics
-    // as `Repository::integration_reason` (`primary` + optional
-    // `secondary` only in the diverged case).
-    let integration_targets = snapshot
-        .as_deref()
-        .and_then(|s| repo.integration_targets(s));
-
-    // Seed the repo-wide comparison-base cache from this snapshot so the
-    // diff/summary preview panes reuse this ref scan instead of capturing their
-    // own. They run on `repo` (`wt list --full`'s summary column) or a clone of
-    // it (the picker's panes), both sharing this `Arc<RepoCache>`.
-    if let Some(s) = snapshot.as_deref() {
-        repo.prime_comparison_base(s);
-    }
-
-    // Patch integration_targets and snapshot into options. When
-    // default_branch is None (unset or stale), null integration_targets
-    // out — tasks otherwise see a target derived from the stale value
-    // and emit "ambiguous argument" noise.
-    options.integration_targets = options
-        .default_branch
-        .as_ref()
-        .and(integration_targets.clone());
-    options.snapshot = snapshot;
 
     // Update is_previous on items: the worktree `wt switch -` returns to,
     // by its recorded path, or else every worktree of the previous branch.
@@ -1843,10 +1796,6 @@ pub fn collect(
             commit_message: commit_message.clone(),
         });
     }
-
-    // No need to prime any ambient ahead/behind cache here: the snapshot
-    // captured above carries the same batched data, and all tasks consume
-    // it by SHA.
 
     // Note: URL template expansion is deferred to work-item generation (in
     // work_items_for_worktree; branch-only rows have no URL), keeping it off
@@ -2368,7 +2317,7 @@ pub fn populate_item(
     // timestamp/message bundle is skipped for prunable rows to match the old
     // task-queue UX where probes against a missing worktree dir failed.
     let is_prunable = item.worktree_data().is_some_and(|d| d.is_prunable());
-    if item.head() != worktrunk::git::NULL_OID
+    if !worktrunk::git::is_null_oid(item.head())
         && let Ok(map) = repo.commit_details_many(&[item.head()])
         && let Some((short_sha, timestamp, commit_message)) = map.get(item.head())
     {
@@ -2396,11 +2345,19 @@ pub fn populate_item(
         options.default_branch = repo.default_branch();
     }
     if options.snapshot.is_none() {
-        // Statusline needs one row. Avoid the list path's repo-wide
-        // `for-each-ref %(ahead-behind:BASE)` prelude here; the
-        // AheadBehind/Upstream tasks already have cached per-pair
+        // One row compares its own branch and the default branch, each with
+        // its upstream, so capture those refs alone. The list path's repo-wide
+        // `for-each-ref %(ahead-behind:BASE)` prelude has no counterpart here
+        // either: the AheadBehind/Upstream tasks have cached per-pair
         // fallbacks that do work only for this item.
-        options.snapshot = repo.capture_refs().ok().map(std::sync::Arc::new);
+        let branches: Vec<&str> = [options.default_branch.as_deref(), item.branch()]
+            .into_iter()
+            .flatten()
+            .collect();
+        options.snapshot = repo
+            .capture_branch_refs(&branches)
+            .ok()
+            .map(std::sync::Arc::new);
     }
     if options.integration_targets.is_none() {
         options.integration_targets = options

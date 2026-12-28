@@ -109,7 +109,9 @@ use std::time::Duration;
 use anyhow::Context as _;
 
 use crate::git::repository::WorkingTree;
-use crate::git::{ErrorExt, GitError, IntegrationReason, Repository, WorktreeInfo, path_dir_name};
+use crate::git::{
+    CommandError, ErrorExt, GitError, IntegrationReason, Repository, WorktreeInfo, path_dir_name,
+};
 use crate::path::format_path_for_display;
 use crate::progress::Progress;
 use crate::remove_dir::remove_dir_with_progress;
@@ -143,19 +145,19 @@ const FSMONITOR_LSOF_TIMEOUT: Duration = Duration::from_secs(2);
 /// `stop` and, on Unix, kills it by PID (SIGTERM, brief wait, SIGKILL) if not.
 ///
 /// This is the single canonical fsmonitor-stop path. It runs **synchronously
-/// while the worktree path still exists** (the socket lives under the
-/// per-worktree git dir and is needed to resolve the owning PID), so its one
-/// caller is [`stage_worktree_removal`], which every removal path runs in the
-/// foreground before the directory is staged or pruned. The detached trash drain
-/// never touches the daemon; keeping daemon management in
-/// the Rust foreground avoids reimplementing socket/PID resolution and signal
-/// escalation as a shell string.
+/// while the worktree exists at `worktree`'s path** (the socket lives under the
+/// per-worktree git dir and is needed to resolve the owning PID). Every removal
+/// path reaches it through [`stage_worktree_removal`], in the foreground before
+/// the directory is staged or pruned, and `wt step relocate` calls it at the new
+/// path after each `git worktree move`. The detached trash drain never touches
+/// the daemon; keeping daemon management in the Rust foreground avoids
+/// reimplementing socket/PID resolution and signal escalation as a shell string.
 ///
 /// Best-effort and fail-open: every step is bounded by a timeout and every
 /// error is logged at debug level and swallowed. A failure here must never
-/// fail or materially slow `wt remove`. The PID is only ever resolved from the
-/// IPC socket *inside the specific worktree being removed*, so a signal can
-/// only ever reach that worktree's own daemon, never another worktree's.
+/// fail or materially slow the caller. The PID is only ever resolved from the
+/// IPC socket *inside `worktree`'s own git dir*, so a signal can only ever reach
+/// that worktree's own daemon, never another worktree's.
 pub fn stop_fsmonitor_daemon(worktree: &WorkingTree) {
     // Graceful path first: a healthy daemon exits cleanly on this IPC request.
     // `worktree` is a `wt`-chosen worktree, so an inherited `GIT_DIR` would
@@ -174,7 +176,7 @@ pub fn stop_fsmonitor_daemon(worktree: &WorkingTree) {
     // linked worktree uses — never hand-construct `<path>/.git`). The daemon
     // binds its IPC socket at `<git-dir>/fsmonitor--daemon.ipc`.
     let socket = match worktree.git_dir() {
-        Ok(git_dir) => git_dir.join(super::fsmonitor::IPC_SOCKET_NAME),
+        Ok(git_dir) => git_dir.join(super::repository::FSMONITOR_SOCKET_NAME),
         Err(e) => {
             tracing::debug!(error = %e, "fsmonitor: could not resolve git dir, skipping force-kill: {e}");
             return;
@@ -194,6 +196,10 @@ pub fn stop_fsmonitor_daemon(worktree: &WorkingTree) {
 /// for *this* worktree: a different worktree's daemon binds a different socket,
 /// and once the daemon exits nothing holds the socket so `lsof` returns no
 /// PID — a dead daemon's reused PID is therefore never reported here.
+///
+/// `lsof` also finds nothing when the socket's path is too long to bind (over
+/// 103 bytes on macOS, 107 on Linux), since Git then binds it by its bare name.
+/// A wedged daemon with such a path is left running.
 #[cfg(unix)]
 fn force_kill_fsmonitor_via_socket(socket: &Path) {
     // No socket means `stop` already reaped a healthy daemon (or one never ran).
@@ -219,11 +225,7 @@ fn force_kill_fsmonitor_via_socket(socket: &Path) {
         .lines()
         .filter_map(|line| line.trim().parse::<u32>().ok())
         .collect();
-    super::fsmonitor::escalate_terminate(
-        &super::fsmonitor::NixSignaller,
-        &pids,
-        super::fsmonitor::REAP_KILL_DEADLINE,
-    );
+    super::reap::reap_pids(&pids);
 }
 
 /// Non-Unix: the daemon uses a named pipe rather than a Unix-domain socket, so
@@ -508,8 +510,9 @@ pub fn stage_worktree_removal(
     }
 
     if force_worktree {
-        // Disclosure does not veto the force removal, but an interrupted
-        // status command still cancels before any directory is removed.
+        // A worktree Git can't read is still removed, with the failure
+        // disclosed. A status that a signal killed says nothing about the
+        // worktree, whose changes would go without their backup.
         match worktree.dirty_files() {
             Ok(dirty_files) if !dirty_files.is_empty() => {
                 // `--force` waives the dirty gate, not recoverability. A
@@ -529,7 +532,7 @@ pub fn stage_worktree_removal(
             }
             Ok(_) => {}
             Err(error) => {
-                if error.interrupt_signal().is_some() {
+                if CommandError::find_in(&error).is_some_and(|error| error.signal.is_some()) {
                     return Err(error);
                 }
                 eprintln!(
@@ -548,16 +551,6 @@ pub fn stage_worktree_removal(
     stop_fsmonitor_daemon(&repo.worktree_at(worktree_path));
 
     Ok(rename_into_trash(repo, worktree_path, &git_dir))
-}
-
-/// [`Repository::worktree_nested_in`] against a fresh registry read.
-///
-/// Planning asks its own inventory. Merge cleanup also asks after approved
-/// pre-remove hooks, before the final removal gates, which is why this reads
-/// afresh. Keep this live registry read out of `stage_worktree_removal`: batch
-/// prune staging must not wait for another removal's registry teardown (#3954).
-pub fn nested_worktree(repo: &Repository, worktree_path: &Path) -> anyhow::Result<Option<PathBuf>> {
-    Repository::at(repo.discovery_path())?.worktree_nested_in(worktree_path)
 }
 
 /// Rename a worktree into `<git-common-dir>/wt/trash/` and prune git metadata.
@@ -659,9 +652,6 @@ pub fn delete_branch_if_safe(
         }
         None => BranchDeletionOutcome::NotDeleted,
     };
-    if matches!(outcome, BranchDeletionOutcome::Integrated(_)) {
-        repo.clear_branch_marker(branch_name);
-    }
 
     Ok(BranchDeletionResult {
         outcome,
@@ -721,7 +711,6 @@ fn cas_delete_branch_outcome(
     expected_sha: &str,
     reason: IntegrationReason,
 ) -> anyhow::Result<BranchDeletionOutcome> {
-    let ref_name = format!("refs/heads/{branch_name}");
     // update-ref bypasses Git's checked-out-branch protection. Sample topology
     // from a fresh Repository cache, independent of the planning-time cache.
     if let Some(path) = fresh_branch_checkout(repo, branch_name)? {
@@ -729,7 +718,7 @@ fn cas_delete_branch_outcome(
     }
     if repo
         .branch_deletions()
-        .delete(repo, &ref_name, expected_sha)?
+        .delete(repo, branch_name, expected_sha)?
     {
         Ok(BranchDeletionOutcome::Integrated(reason))
     } else {
@@ -989,60 +978,6 @@ mod tests {
         assert!(worktree_path.exists());
     }
 
-    #[test]
-    fn nested_worktree_reads_fresh_topology() {
-        let mut test = TestRepo::with_initial_commit();
-        let source = test.add_worktree("source");
-        let repo = Repository::at(test.root_path()).unwrap();
-        // Warm the cache before adding another checkout: the guard must read
-        // topology after planning, independently of that cache.
-        repo.list_worktrees().unwrap();
-        let late = test.add_worktree_at_path("late", &source.join("late"));
-        assert_eq!(nested_worktree(&repo, &source).unwrap(), Some(late));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn nested_worktree_resolves_symlinked_parent() {
-        let mut test = TestRepo::with_initial_commit();
-        let source = test.add_worktree("source");
-        let nested = test.add_worktree_at_path("nested", &source.join("nested"));
-        let alias = test.root_path().parent().unwrap().join("source-alias");
-        std::os::unix::fs::symlink(&source, &alias).unwrap();
-        let repo = Repository::at(test.root_path()).unwrap();
-        assert_eq!(nested_worktree(&repo, &alias).unwrap(), Some(nested));
-    }
-
-    #[test]
-    fn nested_worktree_skips_missing_checkout() {
-        let mut test = TestRepo::with_initial_commit();
-        let source = test.add_worktree("source");
-        let nested = test.add_worktree_at_path("nested", &source.join("nested"));
-        std::fs::rename(&nested, test.root_path().parent().unwrap().join("saved")).unwrap();
-        let repo = Repository::at(test.root_path()).unwrap();
-        assert_eq!(nested_worktree(&repo, &source).unwrap(), None);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn nested_worktree_refuses_unresolvable_checkout() {
-        let mut test = TestRepo::with_initial_commit();
-        let source = test.add_worktree("source");
-        let nested = test.add_worktree_at_path("nested", &source.join("nested"));
-        let saved = test.root_path().parent().unwrap().join("saved");
-        std::fs::rename(&nested, &saved).unwrap();
-        // A symlink loop is an actual resolution error, not evidence that the
-        // registered checkout is absent. Refuse cleanup rather than skip it.
-        std::os::unix::fs::symlink(&nested, &nested).unwrap();
-        let repo = Repository::at(test.root_path()).unwrap();
-        let err = nested_worktree(&repo, &source).unwrap_err();
-        assert!(
-            err.to_string().contains("Failed to resolve worktree @"),
-            "{err:?}"
-        );
-        assert!(saved.join(".git").exists());
-    }
-
     /// Registry serialization starts after the fast-path rename, so worktree
     /// staging can overlap while metadata teardown remains exclusive.
     #[test]
@@ -1147,10 +1082,11 @@ mod tests {
         assert!(!exit.success(), "branch should have been deleted");
     }
 
-    /// Deleting a branch drops its marker, so a later branch reusing the name
-    /// doesn't inherit it; a retained branch keeps its marker.
+    /// Deleting a branch drops its marker and its `branch.<name>` section, so
+    /// a later branch reusing the name doesn't inherit them; a retained branch
+    /// keeps both.
     #[test]
-    fn deletion_clears_branch_marker() {
+    fn deletion_clears_branch_config() {
         let test = TestRepo::with_initial_commit();
         let repo = Repository::at(test.root_path()).unwrap();
         for branch in ["integrated", "forced", "unmerged"] {
@@ -1160,6 +1096,7 @@ mod tests {
                 r#"{"marker":"🤖","set_at":0}"#,
             )
             .unwrap();
+            test.run_git(&["config", &format!("branch.{branch}.remote"), "origin"]);
         }
         test.run_git(&["checkout", "unmerged"]);
         std::fs::write(test.root_path().join("work.txt"), "work\n").unwrap();
@@ -1173,9 +1110,16 @@ mod tests {
         }
 
         let fresh = Repository::at(test.root_path()).unwrap();
-        assert_eq!(fresh.branch_marker("integrated"), None);
-        assert_eq!(fresh.branch_marker("forced"), None);
-        assert_eq!(fresh.branch_marker("unmerged").as_deref(), Some("🤖"));
+        let config = |branch| {
+            let remote = fresh.config_last(&format!("branch.{branch}.remote"));
+            (fresh.branch_marker(branch), remote.unwrap())
+        };
+        assert_eq!(config("integrated"), (None, None));
+        assert_eq!(config("forced"), (None, None));
+        assert_eq!(
+            config("unmerged"),
+            (Some("🤖".to_string()), Some("origin".to_string()))
+        );
     }
 
     /// Deleting `<name>.vars` leaves branch `<name>`'s var named `marker`,
@@ -1375,6 +1319,36 @@ mod tests {
             test.git_output(&["rev-parse", "feature"]),
             test.git_output(&["rev-parse", "main"])
         );
+    }
+
+    /// A local branch whose name spells another ref's full name keeps its own
+    /// unmerged commit, although the ref it spells is merged.
+    #[test]
+    fn retains_unmerged_branch_named_like_a_merged_ref() {
+        let test = TestRepo::with_initial_commit();
+        let merged = test.git_output(&["rev-parse", "main"]);
+        test.run_git(&["branch", "foo"]);
+        test.run_git(&["update-ref", "refs/remotes/origin/foo", &merged]);
+        test.run_git(&["checkout", "--detach"]);
+        std::fs::write(test.root_path().join("unmerged.txt"), "x\n").unwrap();
+        test.run_git(&["add", "unmerged.txt"]);
+        test.run_git(&["commit", "-m", "unmerged"]);
+        let unmerged = test.git_output(&["rev-parse", "HEAD"]);
+        let repo = Repository::at(test.root_path()).unwrap();
+
+        for name in ["refs/heads/foo", "refs/remotes/origin/foo"] {
+            let full_name = format!("refs/heads/{name}");
+            test.run_git(&["update-ref", &full_name, &unmerged]);
+            let snapshot = repo.capture_refs().unwrap();
+
+            let result = delete_branch_if_safe(&repo, &snapshot, name, "main", false).unwrap();
+
+            assert!(
+                matches!(result.outcome, BranchDeletionOutcome::NotDeleted),
+                "{name} was judged integrated"
+            );
+            assert_eq!(test.git_output(&["rev-parse", &full_name]), unmerged);
+        }
     }
 
     #[test]

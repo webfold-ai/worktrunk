@@ -168,6 +168,7 @@ mod integration;
 mod ref_snapshot;
 mod remotes;
 pub mod sha_cache;
+mod temp_dir;
 mod working_tree;
 mod worktrees;
 
@@ -177,10 +178,14 @@ pub use branch::is_valid_branch_name;
 pub use diff::{CommitMessageDetail, PreparedDiff};
 pub use integration::{BranchDiffSpec, IntegrationTargets, select_comparison_base};
 pub use ref_snapshot::RefSnapshot;
+use temp_dir::{OwnedTempDir, TempDirKind};
 pub(super) use working_tree::path_to_logging_context;
 use working_tree::registration_worktree_path;
 pub use working_tree::{InProgressOperation, SafetyBackup, TempIndex, WorkingTree};
 pub use worktrees::{StaleWorktreeWork, duplicated_branches};
+
+/// Name of the socket `git fsmonitor--daemon` binds in its worktree's git dir.
+pub(super) const FSMONITOR_SOCKET_NAME: &str = "fsmonitor--daemon.ipc";
 
 // ============================================================================
 // Repository Cache
@@ -297,17 +302,14 @@ pub(super) struct RepoCache {
     /// branch row peels the same default-branch tip to its tree. Resolved via
     /// [`Repository::commit_to_tree_sha`].
     pub(super) commit_tree: DashMap<String, String>,
-    /// In-memory merge-tree outcome cache: (a_sha, b_sha) -> outcome.
-    /// `git merge-tree --write-tree` is the costliest op in `wt list`, and the
-    /// conflict probe (`has_merge_conflicts_by_sha`) and the integration probe
-    /// (`merge_integration_probe_by_sha` via `would_merge_add_to_target`) run
-    /// the identical `(target, branch)` merge per row for two different
-    /// answers. Their persistent caches (`merge-tree-conflicts` vs
-    /// `merge-add-probe`) are keyed separately, so a cold run would spawn the
-    /// subprocess twice; this front collapses both to one via the entry-lock
-    /// pattern (same as [`Self::merge_base`]). Keys are commit SHAs in call
-    /// order — see `Repository::merge_tree_outcome`.
-    pub(super) merge_tree: DashMap<(String, String), integration::MergeTreeOutcome>,
+    /// In-memory outcomes of the merge-tree probes this process ran:
+    /// (a_sha, b_sha) -> outcome. The conflict, integration and `^…±` checks
+    /// run the identical `(target, branch)` merge per row; on a cold run none
+    /// finds a recorded outcome, so this front collapses them to one probe via
+    /// the entry-lock pattern (same as [`Self::merge_base`]). Keys are commit
+    /// SHAs in call order — see `Repository::probed_merge_tree_outcome`.
+    pub(super) merge_tree:
+        DashMap<(String, String), crate::git::merge_tree_probe::MergeTreeOutcome>,
     /// Effective remote URLs: remote_name -> effective URL (with `url.insteadOf` applied).
     /// Separate from `all_config` because `git remote get-url` applies
     /// `url.insteadOf` rewrites that aren't visible in raw config.
@@ -369,10 +371,6 @@ pub(super) struct RepoCache {
     /// are not interchangeable, so a `normal` entry must never be served to
     /// a caller that needs `all` (and vice versa).
     pub(super) status_porcelain: DashMap<(PathBuf, bool), Vec<u8>>,
-    /// Process-scoped object databases created by observational repository
-    /// clones. Original clones consult this shared set so Worktrunk's own
-    /// temporary directories never appear as untracked worktree content.
-    pub(super) observation_object_directories: DashMap<PathBuf, ()>,
 }
 
 /// Result of resolving a worktree name.
@@ -514,7 +512,6 @@ static GIT_COMMON_DIR_CACHE: LazyLock<DashMap<PathBuf, PathBuf>> = LazyLock::new
 /// [`Repository::prune_worktree_entry`] and [`Repository::remove_worktree`]
 /// take its write side. The branch deletion coordinator serializes safe ref
 /// mutations, which contend on Git's packed-refs lock even for different branches.
-/// Its interruption state lasts for this process's CLI invocation.
 ///
 /// Registry guards are non-reentrant: a guarded operation must not call another
 /// registry accessor. In `wt step prune`, the command's `output_lock` precedes
@@ -791,26 +788,12 @@ pub struct Repository {
     temporary_object_store: Option<Arc<TemporaryObjectStore>>,
 }
 
-/// A process-scoped object database plus its visibility registration.
-///
-/// The shared registration lets repository clones that do not carry the
-/// redirect exclude Worktrunk's own directory from untracked-file views. It
-/// must disappear with the last redirected clone so a subsequently-created
-/// user path at the same location is visible again.
+/// A process-scoped object database, removed when the last redirected clone
+/// drops it.
 #[derive(Debug)]
 struct TemporaryObjectStore {
-    directory: tempfile::TempDir,
+    directory: OwnedTempDir,
     alternates: OsString,
-    registered_path: PathBuf,
-    cache: Arc<RepoCache>,
-}
-
-impl Drop for TemporaryObjectStore {
-    fn drop(&mut self) {
-        self.cache
-            .observation_object_directories
-            .remove(&self.registered_path);
-    }
 }
 
 /// Accept only complete selector batches; an unborn HEAD is Git's one
@@ -822,6 +805,11 @@ fn rev_parse_fields(output: &std::process::Output, count: usize) -> Option<Vec<&
         && (output.status.success() || fields.last() == Some(&b"HEAD".as_slice())))
     .then_some(fields)
 }
+
+/// The git command [`Repository::at`] discovers a repository with. Its
+/// failure stays unclassified: exit 128 doesn't say whether the repository is
+/// missing or unreadable.
+pub(crate) const DISCOVERY_ARGS: [&str; 2] = ["rev-parse", "--git-common-dir"];
 
 impl Repository {
     /// Discover the repository from the current directory.
@@ -917,28 +905,18 @@ impl Repository {
     /// checkout. If the system temporary directory is unavailable, the store
     /// falls back to the Git common directory. A *mutating* command must never
     /// redirect because its commit would disappear with the store.
+    ///
+    /// The first temporary directory a process creates sweeps abandoned ones
+    /// from the system temp directory (see `temp_dir`), so call this after the
+    /// command's first output.
     pub fn redirect_objects_for_observation(&self) -> anyhow::Result<Self> {
         let alternate = self.object_database_path();
-        let mut builder = tempfile::Builder::new();
-        builder.prefix("worktrunk-list-objects-");
-        let directory = match builder.tempdir() {
-            Ok(directory) => directory,
-            Err(temp_error) => builder.tempdir_in(&self.git_common_dir).context(format!(
-                "Failed to create temporary object database in the system temp directory or Git common directory; system temp error: {temp_error}"
-            ))?,
-        };
+        let directory = OwnedTempDir::create(TempDirKind::ListObjects, &self.git_common_dir)?;
         let alternates = alternate_object_directories(&alternate);
-        let registered_path = directory.path().to_path_buf();
-        self.cache
-            .observation_object_directories
-            .insert(registered_path.clone(), ());
-
         let mut clone = self.clone();
         clone.temporary_object_store = Some(Arc::new(TemporaryObjectStore {
             directory,
             alternates,
-            registered_path,
-            cache: Arc::clone(&self.cache),
         }));
         Ok(clone)
     }
@@ -1365,7 +1343,7 @@ impl Repository {
         // captures the surrounding canonicalize + cache-insert work too.
         let _span = crate::trace::Span::new("resolve_git_common_dir");
 
-        let args = ["rev-parse", "--git-common-dir"];
+        let args = DISCOVERY_ARGS;
         let output = Cmd::new("git")
             .args(args)
             .current_dir(discovery_path)
@@ -1843,7 +1821,7 @@ impl Repository {
     pub fn start_fsmonitor_daemon_at(&self, path: &Path) {
         #[cfg(unix)]
         if let Ok(git_dir) = self.worktree_at(path).git_dir()
-            && socket2::SockAddr::unix(git_dir.join(super::fsmonitor::IPC_SOCKET_NAME))
+            && socket2::SockAddr::unix(git_dir.join(FSMONITOR_SOCKET_NAME))
                 .and_then(|address| {
                     crate::shell_exec::stream_socket(socket2::Domain::UNIX)?.connect(&address)
                 })

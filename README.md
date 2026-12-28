@@ -2,7 +2,7 @@
 
 <h1><img src="docs/public/logo.png" alt="Worktrunk logo" width="50" align="absmiddle">&nbsp;&nbsp;Worktrunk</h1>
 
-> **FORK-NOTICE.** This repository is a fork of [max-sixty/worktrunk](https://github.com/max-sixty/worktrunk), the work of its authors. The README below is upstream's and is left as it is. Licence: MIT OR Apache-2.0, the same as upstream (see `LICENSE-MIT` and `LICENSE-APACHE`). What differs: nothing. When this notice was added, the fork's `main` was identical to upstream `main`. For documentation, releases and bug reports, use upstream: <https://worktrunk.dev>.
+> **FORK-NOTICE.** This repository is a fork of [max-sixty/worktrunk](https://github.com/max-sixty/worktrunk), the work of its authors. The README below is upstream's and is left as it is. Licence: MIT OR Apache-2.0, the same as upstream (see `LICENSE-MIT` and `LICENSE-APACHE`). What differs from upstream: the package version (`1.0.0`, the release line `telos-harness` pins by tag `v1.0.0`); the declared MSRV (`rust-version = "1.96"`, the measured minimum, the fleet's Rust, where upstream's is its weekly policy number); `SECURITY.md` (the disclosure address, `security@webfold.ai`); and the `CHANGELOG.md`'s `1.0.0` section. Upstream's changes are merged in as they come. When this notice was added, the fork's `main` was identical to upstream `main`. For documentation, releases and bug reports, use upstream: <https://worktrunk.dev>.
 
 <!-- Crates.io badge below disabled while shields.io is rate-limited by crates.io
      (renders "CRATES.IO: INVALID"). Tracking: badges/shields#11879. Restore once fixed.

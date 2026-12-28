@@ -1327,6 +1327,11 @@ fn test_copy_ignored_broken_symlink_idempotent(mut repo: TestRepo) {
         "copy-ignored should succeed with broken symlink at destination: {}",
         String::from_utf8_lossy(&output.stderr)
     );
+    // Without --force, the existing destination symlink is left alone.
+    assert_eq!(
+        fs::read_link(dest_target.join("link")).unwrap(),
+        Path::new("old_target")
+    );
 }
 
 /// Test that non-regular files (sockets) inside directories are skipped (GitHub issue #1084)
@@ -1630,6 +1635,11 @@ fn test_copy_ignored_broken_symlink_at_dest_for_regular_file(mut repo: TestRepo)
         "copy-ignored should succeed when destination has broken symlink: {}",
         String::from_utf8_lossy(&output.stderr)
     );
+    // Without --force, the existing destination symlink is left alone.
+    assert_eq!(
+        fs::read_link(feature_path.join(".env")).unwrap(),
+        Path::new("/nonexistent/path/file")
+    );
 }
 
 /// Test that broken symlinks inside directories don't prevent copying (GitHub #1547)
@@ -1660,6 +1670,11 @@ fn test_copy_ignored_broken_symlink_in_dir_at_dest(mut repo: TestRepo) {
         output.status.success(),
         "copy-ignored should succeed when dir entry has broken symlink at dest: {}",
         String::from_utf8_lossy(&output.stderr)
+    );
+    // Without --force, the existing destination symlink is left alone.
+    assert_eq!(
+        fs::read_link(dest_target.join("data.txt")).unwrap(),
+        Path::new("/nonexistent/path/file")
     );
 }
 
@@ -2320,4 +2335,414 @@ fn test_copy_ignored_background_priority_helper_is_traced(mut repo: TestRepo) {
         trace.contains(helper),
         "the priority helper should appear in the -vv trace. trace.log: {trace}"
     );
+}
+
+// ============================================================================
+// [step.copy-ignored] reflink-only config
+// ============================================================================
+
+/// `[step.copy-ignored] reflink-only = true` skips copying with a clear
+/// explanation and hint when the filesystem does not support copy-on-write
+/// reflinks.
+#[rstest]
+fn test_copy_ignored_reflink_only_skips_when_unsupported(mut repo: TestRepo) {
+    let feature_path = repo.add_worktree("feature");
+    fs::write(repo.root_path().join(".env"), "SECRET=value").unwrap();
+    fs::write(repo.root_path().join(".gitignore"), ".env\n").unwrap();
+    repo.write_test_config("[step.copy-ignored]\nreflink-only = true\n");
+
+    assert_cmd_snapshot!(pin_reflink(
+        make_snapshot_cmd(&repo, "step", &["copy-ignored"], Some(&feature_path)),
+        false,
+    ));
+    assert!(
+        !feature_path.join(".env").exists(),
+        "reflink-only must not copy when reflinks are unsupported"
+    );
+}
+
+/// `--config-set step.copy-ignored.reflink-only=true --format=json` emits
+/// `reason: "reflink-only-unsupported"` with zeroed result counts on live runs
+/// and no counts on `--dry-run`.
+#[rstest]
+fn test_copy_ignored_reflink_only_json_reason_live_and_dry_run(mut repo: TestRepo) {
+    let feature_path = repo.add_worktree("feature");
+    fs::write(repo.root_path().join(".env"), "SECRET=value").unwrap();
+    fs::write(repo.root_path().join(".gitignore"), ".env\n").unwrap();
+
+    let live = pin_reflink(repo.wt_command(), false)
+        .args([
+            "step",
+            "copy-ignored",
+            "--config-set",
+            "step.copy-ignored.reflink-only=true",
+            "--format=json",
+        ])
+        .current_dir(&feature_path)
+        .output()
+        .unwrap();
+    assert!(live.status.success());
+    let parsed: serde_json::Value =
+        serde_json::from_str(&String::from_utf8_lossy(&live.stdout)).expect("valid JSON");
+    assert_eq!(parsed["outcome"], "copied");
+    assert_eq!(parsed["dry_run"], false);
+    assert_eq!(parsed["reason"], "reflink-only-unsupported");
+    assert_eq!(parsed["entries"].as_array().unwrap().len(), 0);
+    for key in ["files", "bytes", "reflinked", "written"] {
+        assert_eq!(parsed[key], 0, "live skipped payload should zero {key}");
+    }
+
+    let plan = pin_reflink(repo.wt_command(), false)
+        .args([
+            "step",
+            "copy-ignored",
+            "--config-set",
+            "step.copy-ignored.reflink-only=true",
+            "--dry-run",
+            "--format=json",
+        ])
+        .current_dir(&feature_path)
+        .output()
+        .unwrap();
+    assert!(plan.status.success());
+    let planned: serde_json::Value =
+        serde_json::from_str(&String::from_utf8_lossy(&plan.stdout)).expect("valid JSON");
+    assert_eq!(planned["outcome"], "planned");
+    assert_eq!(planned["dry_run"], true);
+    assert_eq!(planned["reason"], "reflink-only-unsupported");
+    assert_eq!(planned["entries"].as_array().unwrap().len(), 0);
+    for key in ["files", "bytes", "reflinked", "written"] {
+        assert!(planned[key].is_null(), "dry-run plan must not carry {key}");
+    }
+    assert!(!feature_path.join(".env").exists());
+}
+
+/// When reflinks are supported, `reflink-only = true` copies matching files
+/// and directories normally, including replacing existing files with `--force`.
+#[rstest]
+fn test_copy_ignored_reflink_only_copies_when_supported(mut repo: TestRepo) {
+    let feature_path = repo.add_worktree("feature");
+    fs::write(repo.root_path().join(".env"), "SECRET=value").unwrap();
+    fs::create_dir_all(repo.root_path().join("cache")).unwrap();
+    fs::write(repo.root_path().join("cache/blob"), "data").unwrap();
+    fs::write(repo.root_path().join(".gitignore"), ".env\ncache/\n").unwrap();
+    repo.write_test_config("[step.copy-ignored]\nreflink-only = true\n");
+
+    let output = pin_reflink(repo.wt_command(), true)
+        .args(["step", "copy-ignored", "--format=json"])
+        .current_dir(&feature_path)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "copy-ignored with reflink-only should succeed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let parsed: serde_json::Value =
+        serde_json::from_str(&String::from_utf8_lossy(&output.stdout)).expect("valid JSON");
+    assert_eq!(parsed["outcome"], "copied");
+    assert_eq!(parsed["files"], 2);
+    assert_eq!(parsed["reflinked"], 2);
+    assert_eq!(parsed["written"], 0);
+    assert!(parsed["reason"].is_null());
+    assert!(feature_path.join(".env").exists());
+    assert!(feature_path.join("cache/blob").exists());
+
+    // `--force` replaces an existing file via sibling temp file + atomic persist.
+    fs::write(repo.root_path().join(".env"), "SECRET=updated").unwrap();
+    let forced = pin_reflink(repo.wt_command(), true)
+        .args(["step", "copy-ignored", "--force", "--format=json"])
+        .current_dir(&feature_path)
+        .output()
+        .unwrap();
+    assert!(
+        forced.status.success(),
+        "copy-ignored --force with reflink-only should succeed: {}",
+        String::from_utf8_lossy(&forced.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(feature_path.join(".env")).unwrap(),
+        "SECRET=updated"
+    );
+}
+
+/// Project config (`.config/wt.toml`) can enable `reflink-only = true`, and
+/// user config or `--config-set` overrides it in either direction.
+#[rstest]
+fn test_copy_ignored_reflink_only_precedence_project_user_and_config_set(mut repo: TestRepo) {
+    let feature_path = repo.add_worktree("feature");
+    fs::write(repo.root_path().join(".env"), "SECRET=value").unwrap();
+    fs::write(repo.root_path().join(".gitignore"), ".env\n").unwrap();
+
+    // Project config turns reflink-only on; user config leaves it unset -> skipped.
+    let project_on = "[step.copy-ignored]\nreflink-only = true\n";
+    repo.write_project_config(project_on);
+    write_worktree_project_config(&feature_path, project_on);
+    let skipped = pin_reflink(repo.wt_command(), false)
+        .args(["step", "copy-ignored", "--format=json"])
+        .current_dir(&feature_path)
+        .output()
+        .unwrap();
+    assert!(skipped.status.success());
+    let parsed: serde_json::Value =
+        serde_json::from_str(&String::from_utf8_lossy(&skipped.stdout)).expect("valid JSON");
+    assert_eq!(parsed["reason"], "reflink-only-unsupported");
+    assert!(!feature_path.join(".env").exists());
+
+    // `--config-set step.copy-ignored.reflink-only=false` overrides project config -> copies in full.
+    let overridden = pin_reflink(repo.wt_command(), false)
+        .args([
+            "step",
+            "copy-ignored",
+            "--config-set",
+            "step.copy-ignored.reflink-only=false",
+            "--format=json",
+        ])
+        .current_dir(&feature_path)
+        .output()
+        .unwrap();
+    assert!(overridden.status.success());
+    let parsed: serde_json::Value =
+        serde_json::from_str(&String::from_utf8_lossy(&overridden.stdout)).expect("valid JSON");
+    assert!(parsed["reason"].is_null());
+    assert_eq!(parsed["files"], 1);
+    assert!(feature_path.join(".env").exists());
+    fs::remove_file(feature_path.join(".env")).unwrap();
+
+    // Project config sets false, user config sets true -> user config wins and skips.
+    let project_off = "[step.copy-ignored]\nreflink-only = false\n";
+    repo.write_project_config(project_off);
+    write_worktree_project_config(&feature_path, project_off);
+    repo.write_test_config("[step.copy-ignored]\nreflink-only = true\n");
+    let user_wins = pin_reflink(repo.wt_command(), false)
+        .args(["step", "copy-ignored", "--format=json"])
+        .current_dir(&feature_path)
+        .output()
+        .unwrap();
+    assert!(user_wins.status.success());
+    let parsed: serde_json::Value =
+        serde_json::from_str(&String::from_utf8_lossy(&user_wins.stdout)).expect("valid JSON");
+    assert_eq!(parsed["reason"], "reflink-only-unsupported");
+    assert!(!feature_path.join(".env").exists());
+}
+
+/// `--dry-run` with `reflink-only = true` never creates or removes probe files
+/// in either worktree: both worktree roots are set read-only (`0o555`) before
+/// running the real host probe (no `WORKTRUNK_TEST_REFLINK`).
+#[cfg(unix)]
+#[rstest]
+fn test_copy_ignored_reflink_only_dry_run_is_read_only(mut repo: TestRepo) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let feature_path = repo.add_worktree("feature");
+    fs::write(repo.root_path().join(".env"), "SECRET=value").unwrap();
+    fs::write(repo.root_path().join(".gitignore"), ".env\n").unwrap();
+    repo.write_test_config("[step.copy-ignored]\nreflink-only = true\n");
+
+    let src_root = repo.root_path().to_path_buf();
+    fs::set_permissions(&src_root, fs::Permissions::from_mode(0o555)).unwrap();
+    fs::set_permissions(&feature_path, fs::Permissions::from_mode(0o555)).unwrap();
+
+    let output = repo
+        .wt_command()
+        .args(["step", "copy-ignored", "--dry-run", "--format=json"])
+        .current_dir(&feature_path)
+        .output()
+        .unwrap();
+
+    // Restore permissions before asserting so tempdir cleanup always succeeds.
+    fs::set_permissions(&src_root, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(&feature_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+    assert!(
+        output.status.success(),
+        "--dry-run with reflink-only must succeed on read-only worktrees: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let parsed: serde_json::Value =
+        serde_json::from_str(&String::from_utf8_lossy(&output.stdout)).expect("valid JSON");
+    assert_eq!(parsed["outcome"], "planned");
+    assert_eq!(parsed["dry_run"], true);
+    assert!(!feature_path.join(".env").exists());
+}
+
+/// End-to-end without `WORKTRUNK_TEST_REFLINK`: exercises the real filesystem
+/// probe on the host runner and asserts the platform-independent invariant.
+#[rstest]
+fn test_copy_ignored_reflink_only_real_probe_invariant(mut repo: TestRepo) {
+    let feature_path = repo.add_worktree("feature");
+    fs::write(repo.root_path().join(".env"), "SECRET=value").unwrap();
+    fs::write(repo.root_path().join(".gitignore"), ".env\n").unwrap();
+
+    let output = repo
+        .wt_command()
+        .args([
+            "step",
+            "copy-ignored",
+            "--config-set",
+            "step.copy-ignored.reflink-only=true",
+            "--format=json",
+        ])
+        .current_dir(&feature_path)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "real-probe reflink-only should succeed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let parsed: serde_json::Value =
+        serde_json::from_str(&String::from_utf8_lossy(&output.stdout)).expect("valid JSON");
+    assert_eq!(parsed["written"], 0, "reflink-only must never write bytes");
+    if parsed["reason"] == "reflink-only-unsupported" {
+        assert_eq!(parsed["files"], 0);
+        assert!(!feature_path.join(".env").exists());
+    } else {
+        assert_eq!(parsed["files"], 1);
+        assert_eq!(parsed["reflinked"], 1);
+        assert!(feature_path.join(".env").exists());
+    }
+}
+
+/// Fixture for `step.copy-ignored.include`: `.env` and `target/` are both
+/// ignored, `tracked.txt` is not, and `.worktreeinclude` selects only `.env`.
+fn setup_copy_ignored_include_fixture(repo: &mut TestRepo) -> PathBuf {
+    let feature_path = repo.add_worktree("feature");
+    let root = repo.root_path();
+    fs::create_dir_all(root.join("target/debug")).unwrap();
+    fs::write(root.join("target/debug/app"), "binary").unwrap();
+    fs::write(root.join(".env"), "SECRET=value").unwrap();
+    fs::write(root.join("notes.txt"), "not ignored").unwrap();
+    fs::write(root.join(".gitignore"), ".env\ntarget/\n").unwrap();
+    fs::write(root.join(".worktreeinclude"), ".env\n").unwrap();
+    feature_path
+}
+
+/// A configured `include` is used in place of `.worktreeinclude`, not beside
+/// it, and still copies only gitignored paths.
+#[rstest]
+fn test_copy_ignored_include_replaces_worktreeinclude(mut repo: TestRepo) {
+    let feature_path = setup_copy_ignored_include_fixture(&mut repo);
+    let config = "[step.copy-ignored]\ninclude = [\"target/\", \"notes.txt\"]\n";
+    repo.write_project_config(config);
+    write_worktree_project_config(&feature_path, config);
+
+    run_copy_ignored(&repo, &feature_path);
+
+    assert!(feature_path.join("target/debug/app").exists());
+    assert!(
+        !feature_path.join(".env").exists(),
+        ".worktreeinclude is not read when include is set"
+    );
+    assert!(
+        !feature_path.join("notes.txt").exists(),
+        "a path include names must still be gitignored"
+    );
+}
+
+/// The most specific `include` wins: user config replaces project config, and
+/// `--config-set` replaces both, so a single run can narrow the selection.
+#[rstest]
+fn test_copy_ignored_include_most_specific_wins(mut repo: TestRepo) {
+    let feature_path = setup_copy_ignored_include_fixture(&mut repo);
+    let project = "[step.copy-ignored]\ninclude = [\".env\", \"target/\"]\n";
+    repo.write_project_config(project);
+    write_worktree_project_config(&feature_path, project);
+    repo.write_test_config("[step.copy-ignored]\ninclude = [\"target/\"]\n");
+
+    run_copy_ignored(&repo, &feature_path);
+    assert!(feature_path.join("target/debug/app").exists());
+    assert!(
+        !feature_path.join(".env").exists(),
+        "user include replaces the project's list"
+    );
+
+    fs::remove_dir_all(feature_path.join("target")).unwrap();
+    let output = repo
+        .wt_command()
+        .args([
+            "--config-set",
+            r#"step.copy-ignored.include=[".env"]"#,
+            "step",
+            "copy-ignored",
+        ])
+        .current_dir(&feature_path)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(feature_path.join(".env").exists());
+    assert!(
+        !feature_path.join("target").exists(),
+        "--config-set replaces the configured include"
+    );
+}
+
+/// `include = []` selects nothing rather than falling back to
+/// `.worktreeinclude` or to everything, and the empty result points at the
+/// configured selection.
+#[rstest]
+fn test_copy_ignored_include_empty_selects_nothing(mut repo: TestRepo) {
+    let feature_path = setup_copy_ignored_include_fixture(&mut repo);
+    repo.write_test_config("[step.copy-ignored]\ninclude = []\n");
+
+    assert_cmd_snapshot!(snapshot_cmd(
+        &repo,
+        "step",
+        &["copy-ignored"],
+        Some(&feature_path),
+    ));
+    assert!(!feature_path.join(".env").exists());
+    assert!(!feature_path.join("target").exists());
+}
+
+/// A configured `include` satisfies `--require-include` without a
+/// `.worktreeinclude`, and a path-naming pattern reaches inside a wholly
+/// ignored directory as it does from the file.
+#[rstest]
+fn test_copy_ignored_include_satisfies_require_include(mut repo: TestRepo) {
+    let feature_path = setup_copy_ignored_include_fixture(&mut repo);
+    fs::remove_file(repo.root_path().join(".worktreeinclude")).unwrap();
+    repo.write_test_config("[step.copy-ignored]\ninclude = [\"target/debug/\"]\n");
+
+    let output = repo
+        .wt_command()
+        .args(["step", "copy-ignored", "--require-include"])
+        .current_dir(&feature_path)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(feature_path.join("target/debug/app").exists());
+    assert!(!feature_path.join(".env").exists());
+}
+
+/// A pattern containing a line break would turn into two patterns in the file
+/// git reads, so it is rejected and nothing copies.
+#[rstest]
+fn test_copy_ignored_include_rejects_line_break(mut repo: TestRepo) {
+    let feature_path = setup_copy_ignored_include_fixture(&mut repo);
+    repo.write_test_config("[step.copy-ignored]\ninclude = [\".env\\ntarget/\"]\n");
+
+    let output = repo
+        .wt_command()
+        .args(["step", "copy-ignored"])
+        .current_dir(&feature_path)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains(r#"Invalid [step.copy-ignored].include pattern ".env\ntarget/""#),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!feature_path.join(".env").exists());
+    assert!(!feature_path.join("target").exists());
 }

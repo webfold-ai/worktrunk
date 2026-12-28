@@ -5,9 +5,9 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
 use color_print::cformat;
-use worktrunk::git::{Repository, WorktrunkError};
+use worktrunk::git::{CommandError, Repository, WorktrunkError};
 use worktrunk::path::paths_match;
-use worktrunk::shell_exec::Cmd;
+use worktrunk::shell_exec::{Cmd, program_installed};
 use worktrunk::styling::{eprintln, info_message, println, progress_message, success_message};
 
 use crate::commands::is_worktree_at_expected_path;
@@ -20,15 +20,6 @@ const PLUGIN_NAME: &str = "worktrunk";
 /// `PLUGIN@MARKETPLACE` selector `claude plugin uninstall` takes, and the
 /// `id` Claude Code lists the plugin under.
 const PLUGIN_SELECTOR: &str = "worktrunk@worktrunk";
-
-/// Check if Claude Code CLI is available
-pub(super) fn is_claude_available() -> bool {
-    // Allow tests to override detection
-    if let Ok(val) = std::env::var("WORKTRUNK_TEST_CLAUDE_INSTALLED") {
-        return val == "1";
-    }
-    which::which("claude").is_ok()
-}
 
 /// Get the Claude Code config directory.
 ///
@@ -193,9 +184,17 @@ enum ClaudeHook {
     PreToolUse {},
     PermissionRequest(PermissionRequest),
     Stop {},
+    StopFailure {},
+    Interrupt {},
     SessionEnd {},
-    WorktreeCreate { name: String },
-    WorktreeRemove { worktree_path: PathBuf },
+    WorktreeCreate {
+        name: String,
+        #[serde(default)]
+        cwd: PathBuf,
+    },
+    WorktreeRemove {
+        worktree_path: PathBuf,
+    },
 }
 
 /// The fields of a `PermissionRequest` payload the approval reads. Each
@@ -225,10 +224,13 @@ struct PermissionRequest {
 ///   worktree (see [`approves_enter_worktree`]) and otherwise marks the
 ///   session 💬 while the dialog waits. One hook does both because Claude Code
 ///   runs every matching hook in parallel.
-/// - `WorktreeCreate` runs `wt switch --create` and prints the new worktree's
-///   path, resolved through symlinks, which Claude Code reads as the hook's
-///   answer. A name whose branch already exists switches to it without
-///   `--create`, since Claude Code fires the hook again when
+/// - `WorktreeCreate` runs `wt switch --create` in the payload's `cwd`, the
+///   directory the session is working in, which a `cd` and `EnterWorktree`
+///   may have moved into another repository since launch (#4979), or in
+///   `CLAUDE_PROJECT_DIR` when that `cwd` is in no repository (#3453). It prints
+///   the new worktree's path, resolved through symlinks, which Claude Code
+///   reads as the hook's answer. A name whose branch already exists switches
+///   to it without `--create`, since Claude Code fires the hook again when
 ///   `claude --worktree <name>` reopens a kept worktree (#4486). A failure
 ///   exits nonzero with nothing on stdout (#3545).
 /// - `WorktreeRemove` resolves against the worktree path Claude Code hands
@@ -248,23 +250,42 @@ pub fn handle_claude_hook() -> anyhow::Result<()> {
     };
 
     match hook {
-        ClaudeHook::UserPromptSubmit {} => set_marker(&project_dir, Some("🤖")),
-        ClaudeHook::Notification {} | ClaudeHook::PreToolUse {} | ClaudeHook::Stop {} => {
-            set_marker(&project_dir, Some("💬"))
+        ClaudeHook::UserPromptSubmit {} => {
+            set_marker(&project_dir, Some("🤖"));
+            Ok(())
         }
-        ClaudeHook::SessionEnd {} => set_marker(&project_dir, None),
+        ClaudeHook::Notification {}
+        | ClaudeHook::PreToolUse {}
+        | ClaudeHook::Stop {}
+        | ClaudeHook::StopFailure {}
+        | ClaudeHook::Interrupt {} => {
+            set_marker(&project_dir, Some("💬"));
+            Ok(())
+        }
+        ClaudeHook::SessionEnd {} => {
+            set_marker(&project_dir, None);
+            Ok(())
+        }
         ClaudeHook::PermissionRequest(request) => {
             // A payload `wt` can't resolve, such as a `cwd` in no repository,
             // declines, leaving the dialog.
             if approves_enter_worktree(&request).unwrap_or(false) {
                 return print_allow_decision();
             }
-            set_marker(&project_dir, Some("💬"))
+            set_marker(&project_dir, Some("💬"));
+            Ok(())
         }
-        ClaudeHook::WorktreeCreate { name } => {
+        ClaudeHook::WorktreeCreate { name, cwd } => {
+            // A payload `cwd` in no repository, such as after a shell `cd` out of
+            // it (#3453), or no `cwd` at all, falls back to the launch directory.
+            let dir = if !cwd.as_os_str().is_empty() && Repository::at(&cwd).is_ok() {
+                cwd
+            } else {
+                project_dir
+            };
             // A directory no repository resolves from falls through to
             // `--create`, which reports wt's own error.
-            let exists = Repository::at(&project_dir)
+            let exists = Repository::at(&dir)
                 .and_then(|repo| repo.branch(&name).exists_locally())
                 .unwrap_or(false);
             let mut args = vec!["switch"];
@@ -272,7 +293,7 @@ pub fn handle_claude_hook() -> anyhow::Result<()> {
                 args.push("--create");
             }
             args.extend([name.as_str(), "--no-cd", "--format=json"]);
-            let stdout = run_wt(Cmd::new(wt_binary()?).args(args).current_dir(&project_dir))?;
+            let stdout = run_wt(Cmd::new(wt_binary()?).args(args).current_dir(&dir))?;
             let created: serde_json::Value = serde_json::from_slice(&stdout)
                 .context("Failed to parse `wt switch --format=json` output")?;
             let path = created["path"]
@@ -314,7 +335,7 @@ pub fn handle_claude_approve_enter_worktree() -> anyhow::Result<()> {
     if approves_enter_worktree(&request)? {
         return print_allow_decision();
     }
-    Err(WorktrunkError::AlreadyDisplayed { exit_code: 1 }.into())
+    Err(WorktrunkError::AlreadyDisplayed.into())
 }
 
 /// Prints the `PermissionRequest` decision that allows the call.
@@ -327,27 +348,76 @@ fn print_allow_decision() -> anyhow::Result<()> {
     }))
 }
 
-/// Sets or clears the activity marker in the session's launch worktree.
-/// Marker failures never fail a Claude hook.
-fn set_marker(dir: &Path, marker: Option<&str>) -> anyhow::Result<()> {
+/// Sets or clears the activity marker in the given worktree directory.
+/// Returns `true` when `dir` resolved to a Git repository (even if detached),
+/// and `false` otherwise. Marker failures never fail a hook.
+///
+/// Claude Code runs the marker events as async hooks, so it no longer waits for
+/// one write before starting the next event's hook, and every worktree's
+/// sessions share the repository's `config.lock`. A write that finds the lock
+/// held retries briefly instead of dropping the marker. Writes are not
+/// ordered: within a session the events arrive far apart, and an
+/// out-of-order write is corrected by the next event.
+pub(super) fn set_marker(dir: &Path, marker: Option<&str>) -> bool {
+    let Ok(repo) = Repository::at(dir) else {
+        return false;
+    };
     let _ = (|| -> anyhow::Result<()> {
-        let repo = Repository::at(dir)?;
         let Some(branch) = repo.current_worktree().branch()? else {
             return Ok(());
         };
         let key = format!("worktrunk.state.{branch}.marker");
-        if let Some(marker) = marker {
-            let value = serde_json::json!({
-                "marker": marker,
-                "set_at": worktrunk::utils::epoch_now(),
-            });
-            repo.set_config(&key, &value.to_string())?;
-        } else {
-            repo.unset_config(&key)?;
-        }
-        Ok(())
+        retry_on_config_lock(|| {
+            if let Some(marker) = marker {
+                let value = serde_json::json!({
+                    "marker": marker,
+                    "set_at": worktrunk::utils::epoch_now(),
+                });
+                repo.set_config(&key, &value.to_string())
+            } else {
+                repo.unset_config(&key).map(|_| ())
+            }
+        })
     })();
-    Ok(())
+    true
+}
+
+/// Runs a `git config` write, retrying while another writer holds
+/// `config.lock`. Git exits with -1 when it cannot take the lock (255 on Unix).
+///
+/// Git 2.56 waits for the lock itself, for `core.configLockTimeout` (1s by
+/// default); older Gits fail at once. Retrying until the same 1s deadline gives
+/// older Gits Git's own default and adds no wait on top of a newer Git's.
+///
+/// Every agent integration's marker write goes through this: Claude Code's and
+/// Antigravity's via [`set_marker`], and the Codex, Copilot CLI, OpenCode, Pi
+/// and oh-my-pi hooks via `wt config state marker set` / `clear`.
+pub(super) fn retry_on_config_lock(
+    write: impl FnMut() -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    retry_on_config_lock_within(std::time::Duration::from_secs(1), write)
+}
+
+fn retry_on_config_lock_within(
+    budget: std::time::Duration,
+    mut write: impl FnMut() -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    const DELAY: std::time::Duration = std::time::Duration::from_millis(25);
+    let deadline = std::time::Instant::now() + budget;
+    loop {
+        match write() {
+            Err(err)
+                if std::time::Instant::now() < deadline
+                    && err
+                        .chain()
+                        .find_map(|e| e.downcast_ref::<CommandError>())
+                        .is_some_and(|e| matches!(e.exit_code, Some(255 | -1))) =>
+            {
+                std::thread::sleep(DELAY);
+            }
+            result => return result,
+        }
+    }
 }
 
 /// The running `wt` binary, which the hook runs again for each action.
@@ -364,10 +434,8 @@ fn run_wt(cmd: Cmd) -> anyhow::Result<Vec<u8>> {
         .write_all(&output.stderr)
         .context("Failed to write wt's stderr")?;
     if !output.status.success() {
-        return Err(WorktrunkError::AlreadyDisplayed {
-            exit_code: output.status.code().unwrap_or(1),
-        }
-        .into());
+        let exit = WorktrunkError::from_child_status(&output.status, None);
+        return Err(anyhow::Error::from(exit).context(WorktrunkError::AlreadyDisplayed));
     }
     Ok(output.stdout)
 }
@@ -496,8 +564,89 @@ fn require_settings_path() -> anyhow::Result<PathBuf> {
 
 /// Bail if `claude` CLI is not available
 fn require_claude_cli() -> anyhow::Result<()> {
-    if is_claude_available() {
+    if program_installed("claude") {
         return Ok(());
     }
     bail!("claude CLI not found. Install Claude Code first: https://code.claude.com/docs/en/setup");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    fn git_failure(exit_code: i32) -> anyhow::Error {
+        anyhow::Error::from(CommandError {
+            program: "git".into(),
+            args: vec!["config".into()],
+            stderr: String::new(),
+            stdout: String::new(),
+            exit_code: Some(exit_code),
+            signal: None,
+        })
+        .context("Failed to set config")
+    }
+
+    #[test]
+    fn retries_a_locked_write_until_it_succeeds() {
+        let mut attempts = 0;
+        let result = retry_on_config_lock_within(Duration::from_secs(10), || {
+            attempts += 1;
+            if attempts < 3 {
+                Err(git_failure(255))
+            } else {
+                Ok(())
+            }
+        });
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(attempts, 3);
+    }
+
+    #[test]
+    fn retries_windows_lock_exit_code() {
+        let mut attempts = 0;
+        let result = retry_on_config_lock_within(Duration::from_secs(10), || {
+            attempts += 1;
+            if attempts < 2 {
+                Err(git_failure(-1))
+            } else {
+                Ok(())
+            }
+        });
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(attempts, 2);
+    }
+
+    #[test]
+    fn returns_other_failures_at_once() {
+        let failures: [fn() -> anyhow::Error; 2] =
+            [|| git_failure(1), || anyhow::anyhow!("not a git failure")];
+        for err in failures {
+            let mut attempts = 0;
+            let result = retry_on_config_lock_within(Duration::from_secs(10), || {
+                attempts += 1;
+                Err(err())
+            });
+            assert!(result.is_err());
+            assert_eq!(attempts, 1);
+        }
+    }
+
+    #[test]
+    fn gives_up_at_the_deadline() {
+        let budget = Duration::from_millis(100);
+        let start = Instant::now();
+        let mut attempts = 0;
+        let result = retry_on_config_lock_within(budget, || {
+            attempts += 1;
+            Err(git_failure(255))
+        });
+        let err = result.unwrap_err();
+        assert_eq!(
+            CommandError::find_in(&err).and_then(|e| e.exit_code),
+            Some(255)
+        );
+        assert!(attempts > 1, "attempts: {attempts}");
+        assert!(start.elapsed() >= budget);
+    }
 }

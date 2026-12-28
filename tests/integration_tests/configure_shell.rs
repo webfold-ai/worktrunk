@@ -178,6 +178,36 @@ fn test_configure_shell_bashrc_directory_fails(repo: TestRepo, temp_home: TempDi
     assert!(bashrc.is_dir());
 }
 
+/// When every shell fails, each failure is a warning of its own and the error
+/// counts them, as when some shells succeed.
+#[rstest]
+fn test_configure_shell_all_shells_fail(repo: TestRepo, temp_home: TempDir) {
+    let bashrc = temp_home.path().join(".bashrc");
+    let zshrc = temp_home.path().join(".zshrc");
+    fs::create_dir(&bashrc).unwrap();
+    fs::create_dir(&zshrc).unwrap();
+
+    let mut cmd = wt_command();
+    repo.configure_wt_cmd(&mut cmd);
+    set_temp_home_env(&mut cmd, temp_home.path());
+    cmd.env("SHELL", "/bin/zsh");
+    cmd.args(["config", "shell", "install", "--yes"])
+        .current_dir(repo.root_path());
+    let output = cmd.output().unwrap();
+
+    let stderr = String::from_utf8_lossy(&output.stderr)
+        .ansi_strip()
+        .into_owned();
+    assert!(!output.status.success(), "{stderr}");
+    assert!(stderr.contains("▲ Failed to configure bash"), "{stderr}");
+    assert!(stderr.contains("▲ Failed to configure zsh"), "{stderr}");
+    assert!(
+        stderr.contains("✗ Could not configure 2 shell(s)"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("Command failed"), "{stderr}");
+}
+
 #[rstest]
 fn test_configure_shell_continues_after_invalid_bashrc(repo: TestRepo, temp_home: TempDir) {
     let bashrc = temp_home.path().join(".bashrc");
@@ -704,31 +734,16 @@ fn test_uninstall_shell_fish_legacy_conf_d_cleanup(repo: TestRepo, temp_home: Te
 
 /// Test that the legacy cleanup warns (but does not fail) when removal errors.
 ///
-/// Makes the legacy conf.d directory read-only so `fs::remove_file` returns
-/// EACCES. The install still succeeds via the new `functions/` location and
-/// surfaces a warning naming the legacy file.
+/// Puts a directory at the legacy conf.d path so `fs::remove_file` fails. The
+/// install still succeeds via the new `functions/` location and surfaces a
+/// warning naming the legacy file.
 #[rstest]
 #[cfg(unix)]
 fn test_configure_shell_fish_legacy_remove_failure_warns(repo: TestRepo, temp_home: TempDir) {
-    use std::fs::Permissions;
-    use std::os::unix::fs::PermissionsExt;
-
-    let conf_d = temp_home.path().join(".config/fish/conf.d");
-    fs::create_dir_all(&conf_d).unwrap();
-    let legacy_file = conf_d.join("wt.fish");
-    fs::write(&legacy_file, "wt config shell init fish | source").unwrap();
-
-    // Read-only parent dir → remove of contained file fails with EACCES.
-    fs::set_permissions(&conf_d, Permissions::from_mode(0o555)).unwrap();
-
-    // Skip when running as root — permissions don't restrict.
-    let probe = conf_d.join("__probe");
-    if fs::write(&probe, "").is_ok() {
-        let _ = fs::remove_file(&probe);
-        fs::set_permissions(&conf_d, Permissions::from_mode(0o755)).unwrap();
-        eprintln!("Skipping - running with elevated privileges");
-        return;
-    }
+    // A directory at the legacy path still exists, but removing it as a file
+    // fails, without relying on permission bits, which root ignores.
+    let legacy_path = temp_home.path().join(".config/fish/conf.d/wt.fish");
+    fs::create_dir_all(&legacy_path).unwrap();
 
     let mut cmd = wt_command();
     repo.configure_wt_cmd(&mut cmd);
@@ -742,9 +757,6 @@ fn test_configure_shell_fish_legacy_remove_failure_warns(repo: TestRepo, temp_ho
         .current_dir(repo.root_path());
 
     let output = cmd.output().unwrap();
-
-    // Restore permissions so TempDir cleanup succeeds even if assertions fail.
-    fs::set_permissions(&conf_d, Permissions::from_mode(0o755)).unwrap();
 
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
@@ -1219,6 +1231,56 @@ fn test_configure_shell_no_files(repo: TestRepo, temp_home: TempDir) {
         [31m✗[39m [31mNo shell config files found[39m
         ");
     });
+}
+
+/// Install skips a shell with no config file, and for the shell in use it names
+/// the command that creates one, whether or not another shell was configured.
+#[rstest]
+#[case::no_config_file(false, &[])]
+#[case::other_shell_configured(true, &[])]
+#[case::other_command(false, &["--cmd", "git-wt"])]
+fn test_configure_shell_skipped_current_shell_suggests_working_command(
+    repo: TestRepo,
+    temp_home: TempDir,
+    #[case] has_bashrc: bool,
+    #[case] args: &[&str],
+) {
+    if has_bashrc {
+        fs::write(temp_home.path().join(".bashrc"), "").unwrap();
+    }
+    let run = |args: &[&str]| {
+        let mut cmd = wt_command();
+        repo.configure_wt_cmd(&mut cmd);
+        set_temp_home_env(&mut cmd, temp_home.path());
+        cmd.env("SHELL", "/bin/zsh");
+        cmd.env("WORKTRUNK_TEST_ZSH_INSTALLED", "1");
+        cmd.env("WORKTRUNK_TEST_FISH_INSTALLED", "1");
+        cmd.args(args).current_dir(repo.root_path());
+        cmd.output().unwrap()
+    };
+
+    let output = run(&[&["config", "shell", "install", "--yes"], args].concat());
+    assert_eq!(output.status.success(), has_bashrc, "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr)
+        .ansi_strip()
+        .into_owned();
+    let suggestions: Vec<_> = stderr
+        .lines()
+        .filter_map(|line| line.split_once("; to create it, run wt "))
+        .collect();
+    let [(skipped, suggested)] = suggestions[..] else {
+        panic!("expected one suggestion: {stderr}");
+    };
+    assert_eq!(skipped, "↳ Skipped zsh; ~/.zshrc not found");
+
+    let output = run(&[&suggested.split(' ').collect::<Vec<_>>()[..], &["--yes"]].concat());
+    assert!(output.status.success(), "{output:?}");
+    let zshrc = fs::read_to_string(temp_home.path().join(".zshrc")).unwrap();
+    let command = args.last().unwrap_or(&"wt");
+    assert!(
+        zshrc.contains(&format!("command {command} config shell init zsh")),
+        "{zshrc}"
+    );
 }
 
 #[rstest]
@@ -1865,10 +1927,7 @@ fn mock_pwsh(
         .command("_default", response)
         .write(&mock_bin);
     cmd.env("WORKTRUNK_TEST_MOCK_CONFIG_DIR", &mock_bin);
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    let mut paths = vec![mock_bin.clone()];
-    paths.extend(std::env::split_paths(&path));
-    cmd.env("PATH", std::env::join_paths(paths).unwrap());
+    crate::common::prepend_path(cmd, &mock_bin);
     mock_bin
 }
 
@@ -2003,7 +2062,7 @@ fn test_powershell_profile_query_cancellation_stops_install(
         .current_dir(repo.root_path())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped());
-    let child = cmd.spawn().unwrap();
+    let mut child = cmd.spawn().unwrap();
 
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     while mock_calls(&log_dir, "pwsh").is_empty() {
@@ -2011,6 +2070,15 @@ fn test_powershell_profile_query_cancellation_stops_install(
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
     nix::sys::signal::kill(nix::unistd::Pid::from_raw(child.id() as i32), signal).unwrap();
+    // `kill` returns once the signal is pending, not once wt's handler has
+    // run. Holding the query until wt exits keeps a starved signal thread
+    // from losing the race to the profile write. A wt that ignores the
+    // signal stays blocked, so the release then lets it finish and the exit
+    // status below fails.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while child.try_wait().unwrap().is_none() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
     fs::write(mock_bin.join("release"), "").unwrap();
 
     let output = child.wait_with_output().unwrap();
@@ -2021,55 +2089,6 @@ fn test_powershell_profile_query_cancellation_stops_install(
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(!profile.exists());
-    assert!(
-        !home
-            .join(".config/powershell/Microsoft.PowerShell_profile.ps1")
-            .exists()
-    );
-}
-
-/// A `pwsh` killed by INT/TERM while a descendant still holds its output
-/// pipes cancels install too, rather than reading as a timeout past the probe
-/// deadline and falling back to the conventional profile.
-#[cfg(unix)]
-#[rstest]
-#[case::sigint("INT", 130)]
-#[case::sigterm("TERM", 143)]
-fn test_powershell_profile_query_signal_with_pipe_holding_descendant(
-    repo: TestRepo,
-    temp_home: TempDir,
-    #[case] signal: &str,
-    #[case] exit_code: i32,
-) {
-    use std::os::unix::fs::PermissionsExt;
-    let home = canonical_temp_home(&temp_home);
-    let mock_bin = temp_home.path().join("mock-bin");
-    fs::create_dir_all(&mock_bin).unwrap();
-    let pwsh = mock_bin.join("pwsh");
-    fs::write(&pwsh, format!("#!/bin/sh\nsleep 60 &\nkill -{signal} $$\n")).unwrap();
-    fs::set_permissions(&pwsh, fs::Permissions::from_mode(0o755)).unwrap();
-
-    let mut cmd = wt_command();
-    repo.configure_wt_cmd(&mut cmd);
-    set_temp_home_env(&mut cmd, temp_home.path());
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    let mut paths = vec![mock_bin];
-    paths.extend(std::env::split_paths(&path));
-    cmd.env("PATH", std::env::join_paths(paths).unwrap());
-    // Expire the probe before the descendant releases the pipes, yet late
-    // enough that the mock's `kill` lands first even under suite load.
-    cmd.env("WORKTRUNK_TEST_PROBE_TIMEOUT_MS", "5000");
-    cmd.env("WORKTRUNK_TEST_POWERSHELL_ENV", "1");
-    cmd.args(["config", "shell", "install", "powershell", "--yes"])
-        .current_dir(repo.root_path());
-    let output = cmd.output().unwrap();
-
-    assert_eq!(
-        crate::common::shell_exit_code(&output.status),
-        Some(exit_code),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
     assert!(
         !home
             .join(".config/powershell/Microsoft.PowerShell_profile.ps1")
@@ -3291,8 +3310,7 @@ fn test_nushell_auto_detection_creates_vendor_autoload(repo: TestRepo, temp_home
     let mut cmd = wt_command();
     repo.configure_wt_cmd(&mut cmd);
     set_temp_home_env(&mut cmd, temp_home.path());
-    // Force nushell detection via test env var (parallels WORKTRUNK_TEST_POWERSHELL_ENV)
-    cmd.env("WORKTRUNK_TEST_NUSHELL_ENV", "1");
+    cmd.env("WORKTRUNK_TEST_NU_INSTALLED", "1");
     cmd.env("WORKTRUNK_TEST_NU_VENDOR_AUTOLOAD_DIR", &autoload);
     cmd.env("SHELL", "/bin/zsh");
     cmd.arg("config")
@@ -3495,8 +3513,6 @@ fn test_nushell_install_reclaims_only_the_command_name(repo: TestRepo, temp_home
 #[cfg(all(unix, feature = "shell-integration-tests"))]
 #[rstest]
 fn test_nushell_install_target_is_a_vendor_autoload_dir(repo: TestRepo, temp_home: TempDir) {
-    let home = canonical_temp_home(&temp_home);
-
     let mut cmd = wt_command();
     repo.configure_wt_cmd(&mut cmd);
     set_temp_home_env(&mut cmd, temp_home.path());
@@ -3510,16 +3526,16 @@ fn test_nushell_install_target_is_a_vendor_autoload_dir(repo: TestRepo, temp_hom
         String::from_utf8_lossy(&output.stderr)
     );
 
-    // Ask the same `nu` (HOME isolated to temp_home) where it autoloads vendor
-    // files, then confirm worktrunk's wrapper landed in one of those dirs.
-    let listing = std::process::Command::new("nu")
+    // Ask `nu`, in the same isolated environment wt ran in, where it autoloads
+    // vendor files, then confirm worktrunk's wrapper landed in one of those dirs.
+    let mut query = std::process::Command::new("nu");
+    set_temp_home_env(&mut query, temp_home.path());
+    let listing = query
         .args([
             "--no-config-file",
             "-c",
             "$nu.vendor-autoload-dirs | str join (char newline)",
         ])
-        .env("HOME", &home)
-        .env("XDG_CONFIG_HOME", home.join(".config"))
         .output()
         .expect("nu must be on PATH (installed by .github/actions/test-setup)");
     assert!(
@@ -3730,5 +3746,37 @@ fn test_configure_shell_fish_honors_xdg_config_home(repo: TestRepo, temp_home: T
     assert!(
         !completion.exists(),
         "uninstall should remove {completion:?}"
+    );
+}
+
+/// Uninstall that finds only a fish completion file — its wrapper already
+/// gone — still removed fish's integration, so the summary counts one shell.
+#[rstest]
+fn test_uninstall_fish_completion_only_counts_shell(repo: TestRepo, temp_home: TempDir) {
+    let run = |args: &[&str]| {
+        let mut cmd = wt_command();
+        repo.configure_wt_cmd(&mut cmd);
+        set_temp_home_env(&mut cmd, temp_home.path());
+        cmd.env("SHELL", "/bin/fish");
+        cmd.args(args).current_dir(repo.root_path());
+        let output = cmd.output().expect("command should run");
+        let stderr = String::from_utf8_lossy(&output.stderr)
+            .ansi_strip()
+            .into_owned();
+        assert!(output.status.success(), "{args:?} failed: {stderr}");
+        stderr
+    };
+
+    run(&["config", "shell", "install", "fish", "--yes"]);
+    let fish = temp_home.path().join(".config/fish");
+    fs::remove_file(fish.join("functions/wt.fish")).unwrap();
+    let completion = fish.join("completions/wt.fish");
+    assert!(completion.exists());
+
+    let stderr = run(&["config", "shell", "uninstall", "fish", "--yes"]);
+    assert!(!completion.exists(), "{stderr}");
+    assert!(
+        stderr.contains("Removed integration from 1 shell\n"),
+        "{stderr}"
     );
 }

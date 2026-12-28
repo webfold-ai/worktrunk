@@ -907,13 +907,6 @@ fn test_vv_debug_pipeline_silent_on_stderr(repo: TestRepo) {
         "trace.log holds the bounded preview, which is capped before the last ref"
     );
 
-    // The full subprocess stdout still lands in subprocess.log, and trace.log
-    // still captures the humanized trace records — confirm both so a
-    // regression that disables the file sinks fails loudly here too.
-    assert!(
-        raw.lines().any(|l| l.contains("refs/heads/many-branch-")),
-        "subprocess.log should contain the captured for-each-ref stdout"
-    );
     assert!(
         trace.contains("◷ init_logging"),
         "trace.log should contain humanized trace records at -vv"
@@ -1416,4 +1409,49 @@ fn truncate_details_section(result: &mut String, title: &str, placeholder: &str)
             &result[end..],
         );
     }
+}
+
+/// A background hook pipeline must not inherit `WORKTRUNK_VERBOSE`: its
+/// `wt hook run-pipeline` child would re-open the repo-wide trace files at
+/// level 2 and truncate the trace the parent command just wrote.
+#[rstest]
+fn test_worktrunk_verbose_env_not_inherited_by_background_hooks(repo: TestRepo) {
+    repo.write_test_config("post-start = \"echo ${WORKTRUNK_VERBOSE:-unset} > bg-hook-env.txt\"\n");
+    let trace_log = repo.root_path().join(".git/wt/logs/trace.log");
+    let _ = fs::remove_dir_all(repo.root_path().join(".git/wt/logs"));
+
+    let out = repo
+        .wt_command()
+        .args(["hook", "post-start", "--yes"])
+        .env("WORKTRUNK_VERBOSE", "2")
+        .env("NO_COLOR", "1")
+        .output()
+        .expect("wt hook post-start");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // The pipeline child starts logging before it runs its hook, so once the
+    // hook's output exists any truncation has already happened.
+    let env_marker = repo.root_path().join("bg-hook-env.txt");
+    worktrunk::testing::wait_for_file_content(&env_marker);
+    assert_eq!(
+        fs::read_to_string(&env_marker).unwrap().trim(),
+        "unset",
+        "the background hook inherited WORKTRUNK_VERBOSE"
+    );
+
+    // Check the content rather than comparing with an earlier read: the child
+    // can truncate the file before the parent exits.
+    let trace = fs::read_to_string(&trace_log).expect("trace.log after hook");
+    assert!(
+        trace.contains("hook run-pipeline") && trace.contains("(detached, logging to"),
+        "trace.log lost the parent's spawn record:\n{trace}"
+    );
+    assert!(
+        !trace.contains("bg-hook-env.txt"),
+        "trace.log holds the background pipeline's trace:\n{trace}"
+    );
 }

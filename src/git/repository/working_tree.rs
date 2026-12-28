@@ -3,76 +3,19 @@
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, bail};
 use dashmap::mapref::entry::Entry;
-use path_slash::PathExt;
 
-use crate::path::canonicalize_with_parents;
+use crate::path::{canonicalize_with_parents, paths_match};
 use crate::shell_exec::Cmd;
 use crate::styling::{eprintln, hint_message, suggest_command};
 use color_print::cformat;
 use dunce::canonicalize;
 
-use super::{GitError, LineDiff, Repository};
-use crate::git::{CommandError, PlumbingDiff};
-
-const TEMP_INDEX_PREFIX: &str = "worktrunk-temp-index-";
-const TEMP_INDEX_MAX_AGE: Duration = Duration::from_secs(60 * 60);
-
-/// Reclaim index copies and Git's `.lock` siblings left by abrupt exits.
-/// Each current index lives in a private directory with a locked owner file.
-/// Git replaces index files, so the lock must live beside the index rather than
-/// on its inode. Age limits retention; the owner lock proves the directory is
-/// abandoned. Legacy flat indexes have no ownership marker and retain their
-/// age-only cleanup. Normal exits remove the directory through `TempDir`.
-fn sweep_stale_temp_indexes(dir: &Path) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    let now = SystemTime::now();
-    for entry in entries.filter_map(Result::ok) {
-        if !entry
-            .file_name()
-            .to_str()
-            .is_some_and(|name| name.starts_with(TEMP_INDEX_PREFIX))
-        {
-            continue;
-        }
-        let expired = entry
-            .metadata()
-            .ok()
-            .and_then(|metadata| metadata.modified().ok())
-            .and_then(|modified| now.duration_since(modified).ok())
-            .is_some_and(|age| age >= TEMP_INDEX_MAX_AGE);
-        if !expired {
-            continue;
-        }
-        let removal = (|| -> std::io::Result<()> {
-            if entry.file_type()?.is_dir() {
-                let owner = std::fs::OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .open(entry.path().join("owner"))?;
-                match owner.try_lock() {
-                    Err(std::fs::TryLockError::WouldBlock) => return Ok(()),
-                    result => result.map_err(std::io::Error::from)?,
-                }
-                std::fs::remove_dir_all(entry.path())
-            } else {
-                std::fs::remove_file(entry.path())
-            }
-        })();
-        if let Err(error) = removal {
-            tracing::debug!(
-                "Failed to remove stale temporary index {}: {error}",
-                entry.path().display()
-            );
-        }
-    }
-}
+use super::temp_dir::{OwnedTempDir, TempDirKind, pathspecs_without_temp_dirs};
+use super::{GitError, LineDiff, Repository, WorktreeInfo};
+use crate::git::{CommandError, NULL_OID, PlumbingDiff, rebase_branch};
 
 /// A safety backup: an immutable snapshot of uncommitted changes and the ref
 /// whose reflog retains it. The backup commit's parent is the HEAD the changes
@@ -170,29 +113,6 @@ fn parse_numstat_entries(mut output: &[u8]) -> anyhow::Result<Vec<NumstatEntry>>
         });
     }
     Ok(entries)
-}
-
-/// Quote a path component for Git's `glob` pathspec magic. The caller adds
-/// the one intentional wildcard after the escaped literal.
-fn escape_pathspec_glob_literal(path: &str) -> String {
-    path.chars().fold(String::new(), |mut escaped, ch| {
-        if matches!(ch, '\\' | '*' | '?' | '[' | ']') {
-            escaped.push('\\');
-        }
-        escaped.push(ch);
-        escaped
-    })
-}
-
-/// Exclude one Worktrunk-owned temporary directory inside a worktree.
-fn temporary_path_exclusion(worktree_root: &Path, temporary_path: &Path) -> Option<String> {
-    let temporary_path = canonicalize_with_parents(temporary_path);
-    let worktree_root = canonicalize_with_parents(worktree_root);
-    temporary_path
-        .strip_prefix(worktree_root)
-        .ok()
-        .filter(|relative| !relative.as_os_str().is_empty())
-        .map(|relative| format!(":(top,exclude,literal){}", relative.to_slash_lossy()))
 }
 
 /// Parse `git submodule status` output and detect whether any submodule is initialized.
@@ -595,44 +515,57 @@ impl<'a> WorkingTree<'a> {
     /// Get the branch checked out in this worktree, or None if in detached HEAD state.
     ///
     /// Result is cached process-wide in `CURRENT_BRANCHES` (keyed by worktree
-    /// path). Errors (e.g., permission denied, corrupted `.git`) are
-    /// propagated, not swallowed.
+    /// path). A git failure also reads as `None` and is cached the same way;
+    /// this never returns `Err`.
     pub fn branch(&self) -> anyhow::Result<Option<String>> {
         match super::CURRENT_BRANCHES.entry(self.path.clone()) {
             Entry::Occupied(e) => Ok(e.get().clone()),
-            Entry::Vacant(e) => {
-                // rev-parse --symbolic-full-name returns "refs/heads/<branch>" on a branch,
-                // or "HEAD" when detached. Fails on unborn branches (no commits yet),
-                // so fall back to symbolic-ref which works in all cases except detached HEAD.
-                let result = match self.run_command(&["rev-parse", "--symbolic-full-name", "HEAD"])
-                {
-                    Ok(stdout) => stdout.trim().strip_prefix("refs/heads/").map(str::to_owned),
-                    Err(_) => self
-                        .run_command(&["symbolic-ref", "--short", "HEAD"])
-                        .ok()
-                        .map(|s| s.trim().to_owned()),
-                };
+            Entry::Vacant(e) => Ok(e.insert(self.read_branch()).clone()),
+        }
+    }
 
-                Ok(e.insert(result).clone())
-            }
+    /// The branch HEAD names, read from git rather than the
+    /// `CURRENT_BRANCHES` cache. `None` when HEAD is detached or git fails.
+    fn read_branch(&self) -> Option<String> {
+        // rev-parse --symbolic-full-name returns "refs/heads/<branch>" on a branch,
+        // or "HEAD" when detached. Fails on unborn branches (no commits yet),
+        // so fall back to symbolic-ref which works in all cases except detached HEAD.
+        match self.run_command(&["rev-parse", "--symbolic-full-name", "HEAD"]) {
+            Ok(stdout) => stdout.trim().strip_prefix("refs/heads/").map(str::to_owned),
+            Err(_) => self
+                .run_command(&["symbolic-ref", "--short", "HEAD"])
+                .ok()
+                .map(|s| s.trim().to_owned()),
         }
     }
 
     /// Get the HEAD commit SHA for this worktree, or `None` on an unborn branch.
     ///
-    /// Always reads fresh via `git rev-parse HEAD` — HEAD moves mid-command in
+    /// Always reads fresh via `git rev-parse --verify HEAD` — HEAD moves mid-command in
     /// any flow that commits, rebases, or merges, and a cached SHA would
     /// surface stale in template variables (`{{ commit }}`) for hooks that
     /// fire after the move. The fork is cheap (~5 ms) and only fires on the
-    /// few paths that need a HEAD SHA. Errors from `rev-parse` (unborn
-    /// branches) are mapped to `None` so detached and unborn callers look the
-    /// same.
+    /// few paths that need a HEAD SHA. A detached HEAD resolves to its
+    /// SHA. `--quiet` exits 1 only when HEAD names no commit; any other
+    /// failure, such as a killed `git`, is an error rather than evidence of
+    /// an unborn branch, since a caller like [`Self::create_removal_backup`]
+    /// would otherwise drop the branch tip.
     pub fn head_sha(&self) -> anyhow::Result<Option<String>> {
-        Ok(self
-            .run_command(&["rev-parse", "HEAD"])
-            .ok()
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty()))
+        const ARGS: [&str; 5] = [
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "--end-of-options",
+            "HEAD",
+        ];
+        let output = self.run_command_output(&ARGS)?;
+        match output.status.code() {
+            Some(0) => Ok(Some(
+                String::from_utf8_lossy(&output.stdout).trim().to_owned(),
+            )),
+            Some(1) => Ok(None),
+            _ => Err(CommandError::from_failed_output("git", &ARGS, &output).into()),
+        }
     }
 
     /// The tree-ish the index is compared against for staged changes: HEAD,
@@ -640,6 +573,41 @@ impl<'a> WorkingTree<'a> {
     /// needs this spelled out; porcelain `git diff --cached` picks it itself.
     pub fn index_base(&self) -> anyhow::Result<String> {
         self.repo.index_base_for(self.head_sha()?)
+    }
+
+    /// This worktree's entry in [`Repository::list_worktrees`], read from its
+    /// own git dir, so the cost doesn't grow with the repository's other
+    /// worktrees.
+    ///
+    /// `None` when the listing has no entry for this directory: it belongs to
+    /// another repository, it is a bare repository, or the registration behind
+    /// its `.git` names another path (a copied checkout). An entry this finds
+    /// is never prunable, since git resolved the directory through the `.git`
+    /// its registration names.
+    pub fn worktree_info(&self) -> anyhow::Result<Option<WorktreeInfo>> {
+        let git_dir = self.git_dir()?;
+        let listed = if git_dir != self.repo.git_common_dir() {
+            self.repo.registered_path(&git_dir)
+        } else if self.repo.is_bare()? {
+            None
+        } else {
+            Some(self.repo.repo_path()?.to_path_buf())
+        };
+        let root = self.root()?;
+        let Some(path) = listed.filter(|path| paths_match(path, &root)) else {
+            return Ok(None);
+        };
+
+        let head_branch = self.branch()?;
+        Ok(Some(WorktreeInfo {
+            path,
+            head: self.head_sha()?.unwrap_or_else(|| NULL_OID.to_string()),
+            bare: false,
+            detached: head_branch.is_none(),
+            branch: head_branch.or_else(|| rebase_branch(&git_dir)),
+            locked: self.lock_reason()?.map(Option::unwrap_or_default),
+            prunable: None,
+        }))
     }
 
     /// Return cached `git status --porcelain -z` bytes for this worktree.
@@ -671,21 +639,18 @@ impl<'a> WorkingTree<'a> {
         {
             Entry::Occupied(e) => Ok(e.get().clone()),
             Entry::Vacant(e) => {
-                let exclusions = self.observation_path_exclusions()?;
                 let untracked_flag = if untracked_files_all {
                     "--untracked-files=all"
                 } else {
                     "--untracked-files=normal"
                 };
-                let mut args = vec![
+                let stdout = self.run_command_bytes(&[
                     "--no-optional-locks",
                     "status",
                     "--porcelain",
                     "-z",
                     untracked_flag,
-                ];
-                args.extend(exclusions.iter().map(String::as_str));
-                let stdout = self.run_command_bytes(&args)?;
+                ])?;
                 Ok(e.insert(stdout).clone())
             }
         }
@@ -696,17 +661,6 @@ impl<'a> WorkingTree<'a> {
     /// only needs to know whether (and how) the tree is dirty.
     pub fn status_porcelain_cached(&self) -> anyhow::Result<Vec<u8>> {
         self.status_porcelain_cached_with(false)
-    }
-
-    fn observation_path_exclusions(&self) -> anyhow::Result<Vec<String>> {
-        let worktree_root = self.root()?;
-        Ok(self
-            .repo
-            .cache
-            .observation_object_directories
-            .iter()
-            .filter_map(|entry| temporary_path_exclusion(&worktree_root, entry.key()))
-            .collect())
     }
 
     /// Check if the working tree has uncommitted changes.
@@ -1030,19 +984,13 @@ impl<'a> WorkingTree<'a> {
             return Ok(common_dir.to_path_buf());
         }
 
-        // Where the occupant's own registration says it lives. `None` when there
-        // is no registration of ours to ask — the occupant answers to a
-        // different repository, or its registration here has lost its `gitdir`
-        // file.
-        let registrations = common_dir.join("worktrees");
-        let registration = git_dir.filter(|dir| dir.parent() == Some(registrations.as_path()));
-        let occupant_registered_at = registration
+        let occupant_registered_at = git_dir
             .as_deref()
-            .and_then(|entry| registration_worktree_path(entry).ok());
-        if let Some(registration) = registration
+            .and_then(|dir| self.repo.registered_path(dir));
+        if let Some(registration) = git_dir
             && occupant_registered_at
                 .as_deref()
-                .is_some_and(|recorded| crate::path::paths_match(recorded, &self.path))
+                .is_some_and(|recorded| paths_match(recorded, &self.path))
         {
             return Ok(registration);
         }
@@ -1100,10 +1048,18 @@ impl<'a> WorkingTree<'a> {
     /// their contents as blobs. The real-index diff fills any tracked entry the
     /// copied index misses because of racy stat data.
     pub fn working_tree_diff_stats_with_untracked(&self) -> anyhow::Result<LineDiff> {
-        let exclusions = self.observation_path_exclusions()?;
-        let mut args = vec!["ls-files", "--others", "--exclude-standard", "-z"];
-        args.extend(exclusions.iter().map(String::as_str));
-        let untracked_output = self.run_command_output(&args)?;
+        let args: Vec<String> = ["ls-files", "--others", "--exclude-standard", "-z", "--"]
+            .map(String::from)
+            .into_iter()
+            .chain(pathspecs_without_temp_dirs())
+            .collect();
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        // A user's exported literal setting would disable the exclusions.
+        let untracked_output = self
+            .git_command(&arg_refs)
+            .env_remove("GIT_LITERAL_PATHSPECS")
+            .run()
+            .with_context(|| format!("Failed to execute: git {}", args.join(" ")))?;
         if !untracked_output.status.success() {
             return Err(CommandError::from_failed_output("git", &args, &untracked_output).into());
         }
@@ -1166,32 +1122,7 @@ impl<'a> WorkingTree<'a> {
         // A private directory owns the index and Git's replacement `.lock`.
         // Its stable owner lock protects both across Git's atomic renames,
         // including a command suspended beyond the cleanup retention period.
-        let mut builder = tempfile::Builder::new();
-        builder.prefix(TEMP_INDEX_PREFIX);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            builder.permissions(std::fs::Permissions::from_mode(0o700));
-        }
-        // Parallel probes don't wait for the one caller doing this sweep.
-        static SWEPT_SYSTEM_TEMP: AtomicBool = AtomicBool::new(false);
-        if !SWEPT_SYSTEM_TEMP.swap(true, Ordering::Relaxed) {
-            sweep_stale_temp_indexes(&std::env::temp_dir());
-        }
-        let directory = match builder.tempdir() {
-            Ok(directory) => directory,
-            Err(temp_error) => {
-                sweep_stale_temp_indexes(&git_dir);
-                builder.tempdir_in(&git_dir).context(format!(
-                    "Failed to create temporary index in the system temp directory or Git directory; system temp error: {temp_error}"
-                ))?
-            }
-        };
-        let owner = std::fs::File::create_new(directory.path().join("owner"))
-            .context("Failed to create temporary index owner")?;
-        owner
-            .lock()
-            .context("Failed to lock temporary index owner")?;
+        let directory = OwnedTempDir::create(TempDirKind::Index, &git_dir)?;
         let temp = directory.path().join("index");
         let mut real_index_file = match std::fs::File::open(&real_index) {
             Ok(file) => Some(file),
@@ -1207,14 +1138,12 @@ impl<'a> WorkingTree<'a> {
 
         Ok(TempIndex {
             temp,
-            directory,
-            _owner: owner,
+            _directory: directory,
             worktree_root,
             log_ctx,
             object_store_environment: self.repo.object_store_environment().map(
                 |(directory, alternates)| (directory.to_path_buf(), alternates.to_os_string()),
             ),
-            observation_path_exclusions: self.observation_path_exclusions()?,
         })
     }
 
@@ -1317,7 +1246,7 @@ impl<'a> WorkingTree<'a> {
     /// create` honors `submodule.<name>.ignore=all` and sees nothing in a staged
     /// gitlink bump. The backup commit is never signed.
     ///
-    /// To recover, `git reflog show refs/wt-backup/<branch>` lists the backups;
+    /// To recover, `git reflog show <ref>` lists the backups;
     /// `git read-tree <sha>` restores that index, `git checkout <sha> -- .` also
     /// restores the files, and `<sha>^` is the branch tip before the squash.
     ///
@@ -1374,31 +1303,34 @@ impl<'a> WorkingTree<'a> {
             .to_string();
 
         // Read fresh rather than through the cached `branch()`: HEAD can have
-        // moved since it was cached. `rev-parse` fails on an unborn branch,
-        // which `symbolic-ref` still names. Detached HEAD backs up to
+        // moved since it was cached. Detached HEAD backs up to
         // `refs/wt-backup/HEAD`.
-        let branch = match self.run_command(&["rev-parse", "--symbolic-full-name", "HEAD"]) {
-            Ok(stdout) => stdout.trim().strip_prefix("refs/heads/").map(str::to_owned),
-            Err(_) => self
-                .run_command(&["symbolic-ref", "--short", "HEAD"])
-                .ok()
-                .map(|s| s.trim().to_owned()),
-        }
-        .unwrap_or_else(|| "HEAD".to_string());
+        let branch = self.read_branch().unwrap_or_else(|| "HEAD".to_string());
 
         // Slashes are valid in ref names, so use the branch as-is —
         // flattening `/` to `-` would collide e.g. `a/b` with `a-b`.
         // --create-reflog creates the reflog without adding to the stash list.
-        let ref_name = format!("refs/wt-backup/{}", branch);
-        self.run_command(&[
-            "update-ref",
-            "--create-reflog",
-            "-m",
-            message,
-            &ref_name,
-            &backup_sha,
-        ])
-        .context("Failed to create backup ref")?;
+        let mut ref_name = format!("refs/wt-backup/{branch}");
+        let record = |ref_name: &str| {
+            self.run_command(&[
+                "update-ref",
+                "--create-reflog",
+                "-m",
+                message,
+                ref_name,
+                &backup_sha,
+            ])
+        };
+        if let Err(error) = record(&ref_name) {
+            #[cfg(unix)]
+            crate::signal_forwarder::check_cancelled()?;
+            // Git can't hold both `feature` and `feature/login`, and an old
+            // backup outlives its branch. A name with no `/` avoids that.
+            ref_name = format!("refs/wt-backup/{}+", branch.replace('/', "+"));
+            if record(&ref_name).is_err() {
+                return Err(error.context("Failed to create backup ref"));
+            }
+        }
 
         Ok(SafetyBackup {
             sha: backup_sha,
@@ -1425,18 +1357,14 @@ impl<'a> WorkingTree<'a> {
 /// the full list.
 pub struct TempIndex {
     temp: PathBuf,
-    // Field drop order removes the directory before releasing its owner lock.
-    directory: tempfile::TempDir,
-    _owner: std::fs::File,
+    /// Removes the index's directory on drop.
+    _directory: OwnedTempDir,
     worktree_root: PathBuf,
     log_ctx: String,
     /// Copied from the [`Repository`] so a redirected `wt list` writes the temp
     /// index's `write-tree` objects into the temporary store. `None` on the
     /// normal persistent path. See [`Repository::redirect_objects_for_observation`].
     object_store_environment: Option<(PathBuf, OsString)>,
-    /// Exact Worktrunk-owned temporary directories to hide from untracked
-    /// previews when the configured temp directory is inside this worktree.
-    observation_path_exclusions: Vec<String>,
 }
 
 impl TempIndex {
@@ -1448,21 +1376,12 @@ impl TempIndex {
     /// Stage the paths selected by `mode` into this temporary index.
     ///
     /// Uses the same `git add` mode as [`WorkingTree::stage`], minus its
-    /// unmerged-paths gate. All-files mode also scopes the add to the worktree
-    /// root (`-- .`) and, when the system temp directory sits inside the
-    /// worktree, excludes Worktrunk's own temporary indexes.
-    ///
-    /// [`StageMode`]: crate::config::StageMode
+    /// unmerged-paths gate.
     pub fn stage(&self, mode: crate::config::StageMode) -> anyhow::Result<()> {
         let Some(add_args) = mode.add_args() else {
             return Ok(());
         };
-        let mut args: Vec<String> = add_args.iter().map(|arg| (*arg).to_string()).collect();
-        if mode == crate::config::StageMode::All {
-            args.extend(["--".to_string(), ".".to_string()]);
-            self.append_temp_index_exclusion(&mut args)?;
-        }
-        self.run_command(args)?;
+        self.run_command(add_args.iter().copied())?;
         Ok(())
     }
 
@@ -1493,25 +1412,29 @@ impl TempIndex {
 
     /// Register untracked files in the temporary index without adding their
     /// contents. A following `git diff <base>` can then include those files as
-    /// new while preserving the user's real index and staging state. If the
-    /// system temp directory is inside the worktree, the pathspec excludes all
-    /// directories with Worktrunk's dedicated prefix so concurrent temporary
-    /// indexes cannot enter each other's diffs. Keeping the random directories
-    /// directly in the OS temp directory avoids a predictable shared
-    /// parent on multi-user systems.
+    /// new while preserving the user's real index and staging state.
+    ///
+    /// [`pathspecs_without_temp_dirs`] leaves out other commands' temporary
+    /// directories when the system temp directory is inside the worktree.
     pub(super) fn register_untracked(&self) -> anyhow::Result<()> {
-        let mut args = vec![
-            "add".to_string(),
-            "--intent-to-add".to_string(),
+        let args: Vec<String> = [
+            "add",
+            "--intent-to-add",
             // An untracked file may sit outside a sparse-checkout definition.
             // Without --sparse git refuses the entire add, hiding both that
             // file and otherwise-valid worktree changes from the preview.
-            "--sparse".to_string(),
-            "--".to_string(),
-            ".".to_string(),
-        ];
-        self.append_temp_index_exclusion(&mut args)?;
-        self.run_command(args)?;
+            "--sparse",
+            "--",
+        ]
+        .map(String::from)
+        .into_iter()
+        .chain(pathspecs_without_temp_dirs())
+        .collect();
+        // A user's exported literal setting would disable the exclusions.
+        let command = self
+            .command(args.iter().cloned())
+            .env_remove("GIT_LITERAL_PATHSPECS");
+        run_checked(command, &args)?;
         Ok(())
     }
 
@@ -1538,29 +1461,6 @@ impl TempIndex {
             .env("GIT_LITERAL_PATHSPECS", "1")
             .stdin_bytes(paths);
         run_checked(command, &args)?;
-        Ok(())
-    }
-
-    fn append_temp_index_exclusion(&self, args: &mut Vec<String>) -> anyhow::Result<()> {
-        let temp_dir = canonicalize_with_parents(
-            self.directory
-                .path()
-                .parent()
-                .context("Temporary index has no parent directory")?,
-        );
-        let worktree_root = canonicalize_with_parents(&self.worktree_root);
-        if let Ok(relative) = temp_dir.strip_prefix(&worktree_root) {
-            let relative = escape_pathspec_glob_literal(&relative.to_slash_lossy());
-            let separator = if relative.is_empty() { "" } else { "/" };
-            // Explicit glob semantics cover legacy flat indexes and owned
-            // directory contents regardless of inherited GIT_GLOB_PATHSPECS.
-            for suffix in ["*", "*/**"] {
-                args.push(format!(
-                    ":(top,exclude,glob){relative}{separator}{TEMP_INDEX_PREFIX}{suffix}"
-                ));
-            }
-        }
-        args.extend(self.observation_path_exclusions.iter().cloned());
         Ok(())
     }
 
@@ -1628,75 +1528,7 @@ mod tests {
     use crate::git::{LineDiff, Repository};
     use crate::shell_exec::Cmd;
     use crate::testing::TestRepo;
-
-    #[test]
-    fn sweep_stale_temp_indexes_preserves_recent_and_unrelated_entries() {
-        use super::{TEMP_INDEX_MAX_AGE, sweep_stale_temp_indexes};
-        use std::time::{Duration, SystemTime};
-
-        let dir = crate::testing::test_tempdir();
-        let now = SystemTime::now();
-        let old = now - TEMP_INDEX_MAX_AGE - Duration::from_secs(60);
-        for (name, modified) in [
-            ("worktrunk-temp-index-old", old),
-            ("worktrunk-temp-index-old.lock", old),
-            ("worktrunk-temp-index-recent", now),
-            ("worktrunk-temp-index-recent.lock", now),
-            ("worktrunk-temp-index-future", now + TEMP_INDEX_MAX_AGE),
-            ("unrelated", old),
-        ] {
-            let file = std::fs::File::create(dir.path().join(name)).unwrap();
-            file.set_times(std::fs::FileTimes::new().set_modified(modified))
-                .unwrap();
-        }
-
-        sweep_stale_temp_indexes(dir.path());
-        let mut remaining: Vec<_> = std::fs::read_dir(dir.path())
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-            .collect();
-        remaining.sort();
-        assert_eq!(
-            remaining,
-            [
-                "unrelated",
-                "worktrunk-temp-index-future",
-                "worktrunk-temp-index-recent",
-                "worktrunk-temp-index-recent.lock",
-            ]
-        );
-        sweep_stale_temp_indexes(&dir.path().join("missing"));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn sweep_stale_temp_index_directory_requires_released_owner() {
-        use super::sweep_stale_temp_indexes;
-
-        let dir = crate::testing::test_tempdir();
-        let index_dir = dir.path().join("worktrunk-temp-index-owned");
-        std::fs::create_dir(&index_dir).unwrap();
-        let owner = std::fs::File::create_new(index_dir.join("owner")).unwrap();
-        owner.lock().unwrap();
-        std::fs::write(index_dir.join("index"), "staged data").unwrap();
-        std::fs::write(index_dir.join("index.lock"), "pending index").unwrap();
-        std::fs::File::open(&index_dir)
-            .unwrap()
-            .set_times(std::fs::FileTimes::new().set_modified(std::time::SystemTime::UNIX_EPOCH))
-            .unwrap();
-
-        sweep_stale_temp_indexes(dir.path());
-        assert_eq!(
-            std::fs::read(index_dir.join("index")).unwrap(),
-            b"staged data"
-        );
-        assert!(index_dir.join("index.lock").exists());
-        // Parallel tests can fork with this descriptor before the child execs.
-        // Explicitly unlock: closing our copy need not release the child's.
-        owner.unlock().unwrap();
-        sweep_stale_temp_indexes(dir.path());
-        assert!(!index_dir.exists());
-    }
+    use std::path::Path;
 
     #[test]
     fn lock_reason_errors_when_locked_is_unreadable() {
@@ -1914,6 +1746,15 @@ mod tests {
     }
 
     #[test]
+    fn head_sha_ignores_a_file_named_head_on_an_unborn_branch() {
+        let test = TestRepo::new();
+        std::fs::write(test.root_path().join("HEAD"), "file").unwrap();
+        let repo = Repository::at(test.root_path()).unwrap();
+
+        assert_eq!(repo.current_worktree().head_sha().unwrap(), None);
+    }
+
+    #[test]
     fn cached_porcelain_reports_untracked_files_hidden_by_user_config() {
         let test = TestRepo::with_initial_commit();
         test.run_git(&["config", "status.showUntrackedFiles", "no"]);
@@ -2026,6 +1867,33 @@ mod tests {
         );
     }
 
+    /// Git can't store `refs/wt-backup/feature` beside
+    /// `refs/wt-backup/feature/login`, and an old backup outlives its branch.
+    #[rstest::rstest]
+    #[case("feature", "feature/login", "feature+login+")]
+    #[case("feature/login", "feature", "feature+")]
+    #[case("a", "a/{b}/c", "a+{b}+c+")]
+    fn create_safety_backup_beside_a_conflicting_backup(
+        #[case] old: &str,
+        #[case] new: &str,
+        #[case] fallback: &str,
+    ) {
+        let test = TestRepo::with_initial_commit();
+        let repo = Repository::at(test.root_path()).unwrap();
+        let wt = repo.worktree_at(test.root_path());
+        for (branch, ref_name) in [(old, old), (new, fallback)] {
+            test.run_git(&["switch", "-c", branch]);
+            let backup = wt.create_safety_backup(branch).unwrap();
+            assert_eq!(backup.ref_name, format!("refs/wt-backup/{ref_name}"));
+            assert_eq!(
+                test.git_output(&["rev-parse", &backup.ref_name]),
+                backup.sha
+            );
+            test.run_git(&["switch", "main"]);
+            test.run_git(&["branch", "-D", branch]);
+        }
+    }
+
     #[test]
     fn create_removal_backup_on_unborn_branch_has_no_parent() {
         // An unborn branch has no HEAD commit to parent the backup, but still
@@ -2090,8 +1958,7 @@ mod tests {
         // `branch()` fallback still resolves the unborn branch name through
         // `symbolic-ref --short HEAD`, independently of the batch.
         assert_eq!(wt.branch().unwrap().as_deref(), Some("main"));
-        // `head_sha()` returns None on unborn HEAD — `rev-parse HEAD` errors,
-        // mapped to None so detached and unborn callers look the same.
+        // An unborn HEAD has no commit OID.
         assert!(wt.head_sha().unwrap().is_none());
     }
 
@@ -2127,6 +1994,53 @@ mod tests {
         assert_eq!(
             index_before, index_after,
             "real index must not be mutated by the temp-index path"
+        );
+    }
+
+    /// Another command's temporary directory mid-creation or mid-removal, in a
+    /// system temp directory inside the worktree: its `.gitignore` is gone but
+    /// `owner` remains.
+    fn write_unprotected_temp_dirs(root: &Path) {
+        for name in [
+            "local-tmp/worktrunk-temp-index-QIDqKX",
+            "local-tmp/worktrunk-list-objects-QIDqKX",
+        ] {
+            std::fs::create_dir_all(root.join(name)).unwrap();
+            std::fs::write(root.join(name).join("owner"), "").unwrap();
+        }
+        std::fs::write(root.join("loose.txt"), "a\nb\n").unwrap();
+    }
+
+    #[test]
+    fn untracked_registration_skips_worktrunk_temp_dirs_without_gitignore() {
+        let test = TestRepo::with_initial_commit();
+        write_unprotected_temp_dirs(test.root_path());
+        let repo = Repository::at(test.root_path()).unwrap();
+        let wt = repo.worktree_at(test.root_path());
+
+        let index = wt.temp_index_with_untracked().unwrap();
+        let listed = index.run_command(["ls-files"]).unwrap();
+        assert!(listed.contains("loose.txt"), "{listed:?}");
+        assert!(!listed.contains("local-tmp"), "{listed:?}");
+
+        let stats = wt.working_tree_diff_stats_with_untracked().unwrap();
+        assert_eq!(stats.added, 2, "only loose.txt's lines");
+    }
+
+    #[test]
+    fn untracked_registration_with_only_worktrunk_temp_dirs_registers_nothing() {
+        let test = TestRepo::with_initial_commit();
+        write_unprotected_temp_dirs(test.root_path());
+        std::fs::remove_file(test.root_path().join("loose.txt")).unwrap();
+        let repo = Repository::at(test.root_path()).unwrap();
+        let wt = repo.worktree_at(test.root_path());
+
+        let index = wt.temp_index_with_untracked().unwrap();
+        let listed = index.run_command(["ls-files"]).unwrap();
+        assert!(!listed.contains("local-tmp"), "{listed:?}");
+        assert_eq!(
+            wt.working_tree_diff_stats_with_untracked().unwrap(),
+            LineDiff::default()
         );
     }
 
@@ -2258,39 +2172,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn observation_object_directory_is_excluded_from_status_and_diff() {
-        let test = TestRepo::with_initial_commit();
-        let observation_directory = test
-            .root_path()
-            .join("local-tmp/worktrunk-list-objects-test");
-        std::fs::create_dir_all(observation_directory.join("info")).unwrap();
-        std::fs::write(observation_directory.join("info/alternates"), "temporary\n").unwrap();
-        std::fs::write(test.root_path().join("untracked.txt"), "user\n").unwrap();
-
-        let repo = Repository::at(test.root_path()).unwrap();
-        repo.cache
-            .observation_object_directories
-            .insert(observation_directory.clone(), ());
-        let wt = repo.current_worktree();
-
-        let status = wt.status_porcelain_cached().unwrap();
-        assert!(
-            status
-                .windows(b"?? untracked.txt".len())
-                .any(|w| w == b"?? untracked.txt")
-        );
-        assert!(
-            !status
-                .windows(b"worktrunk-list-objects-test".len())
-                .any(|w| w == b"worktrunk-list-objects-test")
-        );
-
-        let stats = wt.working_tree_diff_stats_with_untracked().unwrap();
-        assert_eq!(stats.added, 1);
-        assert_eq!(stats.deleted, 0);
-    }
-
     fn sparse_checkout_with_untracked_file() -> TestRepo {
         let test = TestRepo::with_initial_commit();
         std::fs::create_dir_all(test.root_path().join("visible")).unwrap();
@@ -2332,7 +2213,7 @@ mod tests {
             .expect_err("temporary staging must mirror real git add -A");
         let cmd_err = crate::git::CommandError::find_in(&err)
             .expect("sparse-boundary refusal should remain a CommandError");
-        assert_eq!(cmd_err.command_string(), "git add -A -- .");
+        assert_eq!(cmd_err.command_string(), "git add -A");
     }
 
     #[test]

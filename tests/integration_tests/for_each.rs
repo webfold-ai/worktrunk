@@ -137,7 +137,7 @@ fn test_for_each_json_retains_results_after_template_failure(repo: TestRepo) {
         .output()
         .unwrap();
 
-    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(output.status.code(), Some(2));
     let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     insta::assert_snapshot!(serde_json::to_string_pretty(&json).unwrap(), @r#"
     [
@@ -252,8 +252,10 @@ fn test_for_each_json_spawn_failure(repo: TestRepo) {
     ]);
     let output = cmd.output().unwrap();
 
-    assert!(
-        !output.status.success(),
+    // A command that can't start fails as a user command.
+    assert_eq!(
+        output.status.code(),
+        Some(4),
         "for-each should fail when shell spawn fails: stdout={} stderr={}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr),
@@ -284,22 +286,25 @@ fn test_for_each_json_spawn_failure(repo: TestRepo) {
     }
 }
 
-/// A child terminated by a signal aborts the loop before the next worktree.
-/// Self-signalling TERM exercises native child status without a terminal.
+/// A signal wt receives stops the loop before the next worktree. One that ends
+/// the child is that worktree's failure, and the loop visits the rest.
 #[rstest]
+#[case::wt("$PPID", 143, 1)]
+#[case::child("$$", 4, 4)]
 #[cfg(unix)]
-fn test_for_each_aborts_on_signal_exit(repo: TestRepo) {
-    // The standard fixture already includes main + feature-{a,b,c} worktrees,
-    // so we just need the command to abort on the first visit.
-
-    // A marker file per visited worktree lets us assert that the loop stopped
-    // after the first signal. for-each exec's argv directly with no implicit
-    // shell, so shell features (`&&`, `$$`, `$(...)`) need an explicit
-    // `sh -c` invocation.
+fn test_for_each_signal(
+    repo: TestRepo,
+    #[case] target: &str,
+    #[case] exit_code: i32,
+    #[case] visits: usize,
+) {
+    // A marker file per visited worktree of the standard fixture: main and
+    // feature-{a,b,c}. for-each exec's argv directly with no implicit shell,
+    // so shell features (`&&`, `$$`, `$(...)`) need an explicit `sh -c`.
     let marker_dir = worktrunk::testing::tempdir().expect("create marker tmpdir");
     let marker_path = marker_dir.path().to_string_lossy().to_string();
 
-    let shell_cmd = format!("touch {marker_path}/$(basename \"$(pwd)\") && kill -TERM $$");
+    let shell_cmd = format!("touch {marker_path}/$(basename \"$(pwd)\") && kill -TERM {target}");
 
     let output = repo
         .wt_command()
@@ -307,34 +312,15 @@ fn test_for_each_aborts_on_signal_exit(repo: TestRepo) {
         .output()
         .expect("run wt step for-each");
 
-    // Exit code: 128 + SIGTERM (15) = 143
+    let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(
         crate::common::shell_exit_code(&output.status),
-        Some(143),
-        "expected exit 143 (SIGTERM), got {:?}\nstderr: {}",
-        output.status.code(),
-        String::from_utf8_lossy(&output.stderr),
+        Some(exit_code),
+        "{stderr}"
     );
-
-    // Exactly one marker file should exist — the remaining worktrees must
-    // not have been visited after the signal aborted the loop.
-    let markers: Vec<_> = std::fs::read_dir(marker_dir.path())
-        .expect("read marker dir")
-        .filter_map(Result::ok)
-        .collect();
-    assert_eq!(
-        markers.len(),
-        1,
-        "expected exactly one worktree visited before abort, got {}: stderr={}",
-        markers.len(),
-        String::from_utf8_lossy(&output.stderr),
-    );
-
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("Interrupted"),
-        "expected 'Interrupted' message in stderr, got: {stderr}"
-    );
+    let markers = std::fs::read_dir(marker_dir.path()).unwrap().count();
+    assert_eq!(markers, visits, "{stderr}");
+    assert_eq!(stderr.contains("Interrupted"), exit_code == 143, "{stderr}");
 }
 
 /// Ctrl-C stops the loop even when the child catches it and exits successfully:
@@ -382,7 +368,7 @@ fn test_for_each_json_emitted_on_signal_abort(repo: TestRepo) {
             "--",
             "sh",
             "-c",
-            "kill -TERM $$",
+            "kill -TERM $PPID",
         ])
         .output()
         .expect("run wt step for-each");
@@ -416,26 +402,9 @@ fn test_for_each_json_preserves_caught_exit_on_controller_term(
     repo: TestRepo,
     #[case] exit_code: i32,
 ) {
-    use nix::sys::signal::{Signal, kill, killpg};
+    use nix::sys::signal::{Signal, kill};
     use nix::unistd::Pid;
-    use std::os::unix::process::CommandExt;
-    use std::process::{Child, Command, Stdio};
-
-    struct OwnedJob {
-        keeper: Child,
-        child: Option<Child>,
-    }
-    impl Drop for OwnedJob {
-        fn drop(&mut self) {
-            // The keeper is never reaped before this signal: its PID reserves
-            // the group even if wt has already exited and been collected.
-            let _ = killpg(Pid::from_raw(self.keeper.id() as i32), Signal::SIGKILL);
-            if let Some(child) = &mut self.child {
-                let _ = child.wait();
-            }
-            let _ = self.keeper.wait();
-        }
-    }
+    use std::process::Stdio;
 
     let markers = worktrunk::testing::tempdir().unwrap();
     let ready = markers.path().join("ready");
@@ -450,51 +419,34 @@ while True:
     signal.pause()
 "#;
 
-    let mut job = OwnedJob {
-        keeper: Command::new("sleep")
-            .arg("300")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .process_group(0)
-            .spawn()
-            .unwrap(),
-        child: None,
-    };
-    job.child = Some(
-        repo.wt_command()
-            .args([
-                "-vv",
-                "step",
-                "for-each",
-                "--format=json",
-                "--",
-                "python3",
-                "-c",
-            ])
-            .arg(worker)
-            .arg(&ready)
-            .arg(exit_code.to_string())
-            .env("RUST_LOG", crate::common::FOREGROUND_TRACE_FILTER)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .process_group(job.keeper.id() as i32)
-            .spawn()
-            .unwrap(),
-    );
+    let mut command = repo.wt_command();
+    command
+        .args([
+            "-vv",
+            "step",
+            "for-each",
+            "--format=json",
+            "--",
+            "python3",
+            "-c",
+        ])
+        .arg(worker)
+        .arg(&ready)
+        .arg(exit_code.to_string())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut job =
+        crate::common::SignalJob::spawn_command(&repo, command, markers.path().join("release"));
 
     crate::common::wait_for("for-each command readiness", || {
-        assert!(
-            job.child.as_mut().unwrap().try_wait().unwrap().is_none(),
-            "wt exited before its command became ready"
-        );
+        assert!(job.running(), "wt exited before its command became ready");
         std::fs::read_dir(&ready).unwrap().next().is_some()
     });
     let entry = std::fs::read_dir(&ready).unwrap().next().unwrap().unwrap();
     let metadata: serde_json::Value =
         serde_json::from_slice(&std::fs::read(entry.path()).unwrap()).unwrap();
-    let controller = job.child.as_ref().unwrap().id() as i32;
+    let controller = job.pid().as_raw();
     assert_eq!(metadata["parent"], controller);
     crate::common::wait_for_foreground_admission(
         &repo,
@@ -505,14 +457,11 @@ while True:
             Pid::from_raw(metadata["pid"].as_i64().unwrap() as i32)
         ))
         .unwrap(),
-        Pid::from_raw(job.keeper.id() as i32),
+        job.group(),
     );
     kill(Pid::from_raw(controller), Signal::SIGTERM).unwrap();
 
-    crate::common::wait_for("cancelled for-each completion", || {
-        job.child.as_mut().unwrap().try_wait().unwrap().is_some()
-    });
-    let output = job.child.take().unwrap().wait_with_output().unwrap();
+    let output = job.output();
     assert_eq!(crate::common::shell_exit_code(&output.status), Some(143));
     let json: serde_json::Value = serde_json::from_slice(&output.stdout)
         .unwrap_or_else(|e| panic!("cancelled run must emit JSON: {e}\n{output:?}"));
@@ -780,4 +729,65 @@ fn test_for_each_json_with_failure(repo: TestRepo) {
         // error field contains the raw message from the child process
         assert_eq!(item["error"], "exit code 1");
     }
+}
+
+/// The hidden doc-generation flags belong to wt only before `--`; after it,
+/// they're arguments of the command for-each runs.
+#[rstest]
+#[case("--print-schema")]
+#[case("--help-description")]
+#[case("--help-page")]
+#[case("--help-md")]
+fn test_for_each_passes_doc_flags_to_the_command(repo: TestRepo, #[case] flag: &str) {
+    let output = repo
+        .wt_command()
+        .args([
+            "step",
+            "for-each",
+            "--",
+            "git",
+            "rev-parse",
+            "--sq-quote",
+            flag,
+        ])
+        .output()
+        .unwrap();
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(
+        stdout.contains(&format!("'{flag}'")) || stderr.contains(&format!("'{flag}'")),
+        "for-each should have run git with {flag}; stdout: {stdout}; stderr: {stderr}"
+    );
+}
+
+/// A step alias owns the words after its name, so the hidden doc-generation
+/// flags reach its `{{ args }}` even without `--`.
+#[rstest]
+#[case("--print-schema")]
+#[case("--help-description")]
+#[case("--help-page")]
+#[case("--help-md")]
+fn test_step_alias_receives_doc_flags(repo: TestRepo, #[case] flag: &str) {
+    repo.write_project_config(
+        r#"[aliases]
+show = "echo got {{ args }}"
+"#,
+    );
+    repo.commit("Add alias");
+
+    let output = repo
+        .wt_command()
+        .args(["-y", "step", "show", flag])
+        .output()
+        .unwrap();
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(
+        stdout.contains(&format!("got {flag}")) || stderr.contains(&format!("got {flag}")),
+        "the alias should have run with {flag}; stdout: {stdout}; stderr: {stderr}"
+    );
 }

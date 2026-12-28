@@ -5,8 +5,6 @@
 
 #![cfg(feature = "shell-integration-tests")]
 
-use std::process::Command;
-
 use worktrunk::shell::{Shell, ShellInit};
 
 /// Test that the PowerShell config_line() actually works when evaluated.
@@ -42,7 +40,7 @@ if ($cmd -and $cmd.CommandType -eq 'Function') {{
         config_line
     );
 
-    let output = Command::new("pwsh")
+    let output = crate::common::command_with_wt_env("pwsh")
         .args(["-NoProfile", "-NonInteractive", "-Command", &script])
         .output()
         .expect("Failed to run pwsh");
@@ -95,7 +93,7 @@ wt remove -D test --force
 "#
     );
 
-    let output = Command::new("pwsh")
+    let output = crate::common::command_with_wt_env("pwsh")
         .args(["-NoProfile", "-NonInteractive", "-Command", &script])
         .output()
         .expect("Failed to run pwsh");
@@ -153,7 +151,7 @@ wt list
 "#
     );
 
-    let output = Command::new("pwsh")
+    let output = crate::common::command_with_wt_env("pwsh")
         .args(["-NoProfile", "-NonInteractive", "-Command", &script])
         .output()
         .expect("Failed to run pwsh");
@@ -218,7 +216,7 @@ exit $LASTEXITCODE
 "#
     );
 
-    let output = Command::new("pwsh")
+    let output = crate::common::command_with_wt_env("pwsh")
         .args(["-NoProfile", "-NonInteractive", "-Command", &script])
         .env("TMP", &temp_path)
         .env("TEMP", &temp_path)
@@ -234,6 +232,72 @@ exit $LASTEXITCODE
     );
     assert_eq!(stdout.trim(), target_path.to_str().unwrap());
     assert_eq!(std::fs::read_dir(&temp_path).unwrap().count(), 0);
+}
+
+/// A cd file that can't be created stops the wrapper before it runs `wt`, as
+/// the bash, zsh and fish wrappers stop on a failed `mktemp`.
+#[test]
+fn test_powershell_wrapper_stops_when_temp_file_fails() {
+    let temp_dir = worktrunk::testing::test_tempdir();
+    // A temp directory beneath a regular file, which nothing can create. A
+    // merely missing directory isn't enough: on Windows the PowerShell process
+    // creates it before the wrapper runs, so GetTempFileName succeeds there.
+    let blocker = temp_dir.path().join("not-a-directory");
+    std::fs::write(&blocker, "").unwrap();
+    let missing_temp = blocker.join("temp");
+    let marker = temp_dir.path().join("wt-ran");
+
+    let mock_bin = temp_dir.path().join("mock-wt.ps1");
+    std::fs::write(
+        &mock_bin,
+        r#"
+if ($env:COMPLETE) { exit 0 }
+[IO.File]::WriteAllText($env:WORKTRUNK_TEST_MARKER, "cd file: $env:WORKTRUNK_DIRECTIVE_CD_FILE")
+exit 0
+"#,
+    )
+    .unwrap();
+
+    let wrapper = ShellInit::with_prefix(Shell::PowerShell, "wt".to_string())
+        .generate()
+        .unwrap();
+    let mock_bin_escaped = mock_bin.display().to_string().replace('\'', "''");
+    let script = format!(
+        r#"
+$env:WORKTRUNK_BIN = '{mock_bin_escaped}'
+{wrapper}
+wt switch feature
+Write-Output "code=$LASTEXITCODE"
+"#
+    );
+
+    // The wrapper also loads in Windows PowerShell, whose .NET Framework
+    // creates temp files through a different API.
+    let mut shells = vec!["pwsh"];
+    if cfg!(windows) {
+        shells.push("powershell");
+    }
+    let mut failures = Vec::new();
+    for shell in shells {
+        let _ = std::fs::remove_file(&marker);
+        let output = crate::common::command_with_wt_env(shell)
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .env("TMP", &missing_temp)
+            .env("TEMP", &missing_temp)
+            .env("TMPDIR", &missing_temp)
+            .env("WORKTRUNK_TEST_MARKER", &marker)
+            .output()
+            .unwrap_or_else(|e| panic!("Failed to run {shell}: {e}"));
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let ran = std::fs::read_to_string(&marker).ok();
+        if ran.is_some() || !stdout.contains("code=1") {
+            failures.push(format!(
+                "{shell}: wt ran without a cd file or $LASTEXITCODE wasn't 1.\nmarker: {ran:?}\nstdout: {stdout}\nstderr: {stderr}"
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
 }
 
 /// A directive naming a directory that no longer exists leaves the shell where
@@ -271,7 +335,7 @@ Write-Output "moved=$((Get-Location).Path -ne $before)"
 "#
     );
 
-    let output = Command::new("pwsh")
+    let output = crate::common::command_with_wt_env("pwsh")
         .args(["-NoProfile", "-NonInteractive", "-Command", &script])
         .env("WORKTRUNK_TEST_TARGET", &missing)
         .output()
@@ -286,6 +350,84 @@ Write-Output "moved=$((Get-Location).Path -ne $before)"
         stdout.contains("moved=False"),
         "the shell must stay put.\nstdout: {stdout}\nstderr: {stderr}",
     );
+}
+
+/// With `$PSNativeCommandUseErrorActionPreference` and `Stop`, a failing `wt`
+/// throws out of the wrapper. The wrapper still follows the cd directive and
+/// removes its cd file, as it does when the failure doesn't throw, and the
+/// caller still sees the error and `$LASTEXITCODE`.
+#[test]
+fn test_powershell_wrapper_cleans_up_when_native_failure_throws() {
+    let temp_dir = worktrunk::testing::test_tempdir();
+    let cd_temp = temp_dir.path().join("temp");
+    std::fs::create_dir(&cd_temp).unwrap();
+    let target = temp_dir.path().join("target");
+    std::fs::create_dir(&target).unwrap();
+    let target = dunce::canonicalize(&target).unwrap();
+
+    // `$PSNativeCommandUseErrorActionPreference` covers native commands only,
+    // so the mock is a native executable rather than a `.ps1`.
+    #[cfg(unix)]
+    let mock_bin = {
+        use std::os::unix::fs::PermissionsExt;
+        let path = temp_dir.path().join("mock-wt");
+        std::fs::write(
+            &path,
+            "#!/bin/sh\n[ -n \"$COMPLETE\" ] && exit 0\nprintf '%s' \"$WORKTRUNK_TEST_TARGET\" > \"$WORKTRUNK_DIRECTIVE_CD_FILE\"\nexit 3\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    };
+    #[cfg(windows)]
+    let mock_bin = {
+        let path = temp_dir.path().join("mock-wt.cmd");
+        std::fs::write(
+            &path,
+            "@echo off\r\nif defined COMPLETE exit /b 0\r\n<nul set /p=\"%WORKTRUNK_TEST_TARGET%\">\"%WORKTRUNK_DIRECTIVE_CD_FILE%\"\r\nexit /b 3\r\n",
+        )
+        .unwrap();
+        path
+    };
+
+    let wrapper = ShellInit::with_prefix(Shell::PowerShell, "wt".to_string())
+        .generate()
+        .unwrap();
+    let mock_bin_escaped = mock_bin.display().to_string().replace('\'', "''");
+    let script = format!(
+        r#"
+$env:WORKTRUNK_BIN = '{mock_bin_escaped}'
+{wrapper}
+$PSNativeCommandUseErrorActionPreference = $true
+$ErrorActionPreference = 'Stop'
+try {{ wt switch feature; Write-Output "threw=False" }} catch {{ Write-Output "threw=True" }}
+Write-Output "code=$LASTEXITCODE"
+Write-Output "pwd=$((Get-Location).Path)"
+"#
+    );
+
+    let output = crate::common::command_with_wt_env("pwsh")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .env("TMP", &cd_temp)
+        .env("TEMP", &cd_temp)
+        .env("TMPDIR", &cd_temp)
+        .env("WORKTRUNK_TEST_TARGET", &target)
+        .output()
+        .expect("Failed to run pwsh");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let context = format!("stdout: {stdout}\nstderr: {stderr}");
+    assert!(stdout.contains("threw=True"), "{context}");
+    assert!(stdout.contains("code=3"), "{context}");
+    assert!(
+        stdout.contains(&format!("pwd={}", target.display())),
+        "the directive must still apply.\n{context}"
+    );
+    let left: Vec<_> = std::fs::read_dir(&cd_temp)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert!(left.is_empty(), "cd file left behind: {left:?}\n{context}");
 }
 
 /// Write a `wt` into `dir` that appends `<label> <args>` to the file named by
@@ -348,7 +490,7 @@ exit 0
 "#
     );
 
-    let output = Command::new("pwsh")
+    let output = crate::common::command_with_wt_env("pwsh")
         .args(["-NoProfile", "-NonInteractive", "-Command", &script])
         .env("WORKTRUNK_TEST_CALL_LOG", &call_log)
         .env_remove("WORKTRUNK_BIN")

@@ -1,9 +1,9 @@
 //! Foreground CLI children use the shell-established native Unix job group.
-//! The shared shell fixture also exercises help-pager selection and completion
-//! through the actual TTY entrypoint.
+//! The shared shell fixture also exercises help-pager selection and shell-wrapper
+//! interrupt handling through the actual TTY entrypoint.
 #![cfg(all(unix, feature = "shell-integration-tests"))]
 
-use crate::common::{TestRepo, configure_pty_command, open_pty, repo, wt_bin};
+use crate::common::{TestRepo, configure_pty_command, open_pty, repo, shell_no_rc_args, wt_bin};
 use portable_pty::{Child, CommandBuilder, MasterPty};
 use rstest::rstest;
 use std::io::Write;
@@ -21,7 +21,8 @@ struct Shell {
 impl Shell {
     fn start(repo: &TestRepo) -> Self {
         let mut command = CommandBuilder::new("bash");
-        command.args(["--noprofile", "--norc", "-i"]);
+        command.args(shell_no_rc_args("bash"));
+        command.arg("-i");
         let mut shell = Self::spawn(repo, command);
         shell.wait_for("job-test> ");
         shell
@@ -32,7 +33,9 @@ impl Shell {
         command.env("PS1", "job-test> ");
         command.env("TERM", "dumb");
         command.env("WT_JOB_TEST_BINARY", wt_bin());
-        command.env("WORKTRUNK_CONFIG_PATH", repo.test_config_path());
+        for (key, value) in repo.test_env_vars() {
+            command.env(key, value);
+        }
         let pair = open_pty();
         let child = pair.slave.spawn_command(command).unwrap();
         drop(pair.slave);
@@ -931,126 +934,6 @@ input()
     // the descendant. Completion must not depend on releasing its output pipes.
 }
 
-/// A best-effort timed capture can consume its own child's TERM failure.
-/// It must not turn an independent healthy foreground stream into cancellation.
-#[cfg(unix)]
-#[test]
-fn captured_child_signal_does_not_cancel_foreground_stream() {
-    use std::os::unix::process::ExitStatusExt;
-    use std::time::{Duration, Instant};
-    use worktrunk::shell_exec::Cmd;
-
-    let dir = worktrunk::testing::tempdir().unwrap();
-    let ready = dir.path().join("ready");
-    let release = dir.path().join("release");
-    let body = format!(
-        "printf ready > {}; while [ ! -f {} ]; do :; done",
-        shell_escape::escape(ready.to_string_lossy()),
-        shell_escape::escape(release.to_string_lossy()),
-    );
-
-    // Release before thread::scope joins, including assertion unwinding.
-    struct ReleaseOnDrop(std::path::PathBuf);
-    impl Drop for ReleaseOnDrop {
-        fn drop(&mut self) {
-            let _ = std::fs::write(&self.0, "release");
-        }
-    }
-
-    std::thread::scope(|scope| {
-        let worker = scope.spawn(|| {
-            Cmd::new("sh")
-                .args(["-c", &body])
-                .forward_signals()
-                .stream()
-        });
-        let release_guard = ReleaseOnDrop(release);
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while !ready.exists() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        assert!(ready.exists(), "foreground child did not become ready");
-
-        let captured = Cmd::new("sh")
-            .args(["-c", "kill -TERM $$"])
-            .timeout(Duration::from_secs(1))
-            .run()
-            .unwrap();
-        assert_eq!(captured.status.signal(), Some(15));
-        std::fs::write(&release_guard.0, "release").unwrap();
-        worker
-            .join()
-            .unwrap()
-            .expect("a consumed capture failure cancelled a healthy foreground stream");
-    });
-
-    Cmd::new("true")
-        .forward_signals()
-        .stream()
-        .expect("interruption leaked into the subsequent foreground operation");
-}
-
-/// Deadlines and native interruption cover output EOF, including descendants.
-#[test]
-fn captured_deadline_and_delayed_interrupt_bound_descendant_output() {
-    use worktrunk::git::ErrorExt;
-    use worktrunk::shell_exec::Cmd;
-
-    // Capture deadline, fully buffered interruption, and a quiet pre-threshold exit.
-    for delay in [None, Some(-1), Some(30_000)] {
-        let dir = worktrunk::testing::tempdir().unwrap();
-        let release = dir.path().join("release");
-        let finished = dir.path().join("finished");
-        let body = format!(
-            "(finish() {{ printf finished > {}; }}; trap 'finish; exit 0' TERM; while [ ! -f {} ]; do sleep .01; done; finish) & printf prior; {}",
-            shell_escape::escape(finished.to_string_lossy()),
-            shell_escape::escape(release.to_string_lossy()),
-            if delay.is_none() {
-                "exit 0"
-            } else {
-                "kill -TERM $$"
-            },
-        );
-        // A safety watchdog releases the pipe holder if the wait regresses.
-        let (release_tx, release_rx) = mpsc::channel();
-        std::thread::scope(|scope| {
-            let watchdog = scope.spawn(move || {
-                let fallback = release_rx.recv_timeout(Duration::from_secs(10)).is_err();
-                std::fs::write(&release, "release").unwrap();
-                let deadline = Instant::now() + Duration::from_secs(10);
-                while !finished.exists() && Instant::now() < deadline {
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                assert!(finished.exists(), "descendant did not finish after release");
-                fallback
-            });
-            if let Some(delay) = delay {
-                let error = Cmd::new("sh")
-                    .args(["-c", &body])
-                    .delayed_stream(delay, None)
-                    .unwrap_err();
-                assert_eq!(error.interrupt_signal(), Some(15));
-                let failure = error
-                    .downcast_ref::<worktrunk::shell_exec::StreamCommandError>()
-                    .unwrap();
-                assert_eq!(failure.output, "prior");
-            } else {
-                let error = Cmd::new("sh")
-                    .args(["-c", &body])
-                    .timeout(Duration::from_millis(200))
-                    .run()
-                    .expect_err("a retained output pipe must respect the capture deadline");
-                assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
-            }
-            release_tx.send(()).unwrap();
-            assert!(
-                !watchdog.join().unwrap(),
-                "output wait required watchdog release"
-            );
-        });
-    }
-}
-
 fn wrapper_prompt(shell: &mut Shell, marker: &str) {
     shell.wait_for(marker);
     // The setup line itself names the prompt, and a preceding command may
@@ -1095,21 +978,16 @@ fn wrapper_shell(repo: &TestRepo, name: &str, binary: &std::path::Path) -> Shell
     let dialect = if name == "/bin/bash" { "bash" } else { name };
     let temporary = repo.root_path().join("wrapper-temporary");
     std::fs::create_dir(&temporary).unwrap();
-    let wrapper = std::process::Command::new(wt_bin())
+    let wrapper = repo
+        .wt_command()
         .args(["config", "shell", "init", dialect])
-        .env("WORKTRUNK_CONFIG_PATH", repo.test_config_path())
-        .current_dir(repo.root_path())
         .output()
         .unwrap();
     assert!(wrapper.status.success());
     std::fs::write(repo.root_path().join("wrapper-init"), wrapper.stdout).unwrap();
     let mut command = CommandBuilder::new(crate::common::shell::shell_binary(name));
-    match dialect {
-        "bash" => command.args(["--noprofile", "--norc", "-i"]),
-        "zsh" => command.args(["-f", "-i"]),
-        "fish" => command.args(["--no-config", "-i"]),
-        _ => unreachable!(),
-    }
+    command.args(shell_no_rc_args(dialect));
+    command.arg("-i");
     let mut shell = Shell::spawn(repo, command);
     let temporary = shell_escape::escape(temporary.to_string_lossy().into_owned().into());
     let binary = recording_wrapper_binary(repo, binary);
@@ -1168,7 +1046,7 @@ fn nushell_interrupt_runs_wrapper_cleanup(
         quote(&repo.root_path().join("wrapper-cwd")),
     );
     let mut command = CommandBuilder::new("nu");
-    command.arg("--no-config-file");
+    command.args(shell_no_rc_args("nu"));
     if interactive {
         command.arg("-i");
     } else {
@@ -1508,9 +1386,9 @@ sys.exit({'zero': 0, 'three': 3}.get(sys.argv[1], 130))
         );
         assert_wrapper_directives_removed(&repo);
     }
-    // A foreground hook uses an exec leaf, so actual wt propagates a real
-    // SIGINT rather than a shell intermediary's ordinary exit code 130.
-    repo.write_project_config("post-start = 'exec python3 -c \"import os,signal; signal.signal(2,signal.SIG_DFL); signal.pthread_sigmask(signal.SIG_UNBLOCK,{2}); os.kill(os.getpid(),2)\"'");
+    // The hook sends wt the SIGINT, and actual wt ends by it rather than with
+    // an ordinary exit code 130.
+    repo.write_project_config("post-start = 'kill -INT $PPID'");
     let binary = quote(&recording_wrapper_binary(&repo, &wt_bin()));
     let binary = if name == "fish" {
         format!("set -gx WORKTRUNK_BIN {binary}")
@@ -1621,7 +1499,8 @@ while True:
             quote(&after_path)
         );
         let mut command = CommandBuilder::new(name);
-        command.args(["--noprofile", "--norc", "-c", &script]);
+        command.args(shell_no_rc_args("bash"));
+        command.args(["-c", &script]);
         let mut shell = Shell::spawn(&repo, command);
         let info = native_info(&repo, &format!("script-info-{mode}"));
         shell.remember(info[0]);
@@ -1635,7 +1514,22 @@ while True:
             1,
             "EXIT ran more than once: {status}"
         );
-        let observed = (status, next_path.exists(), after_path.exists());
+        // Native Bash reports 0 when it takes its own SIGINT while still
+        // waiting for the child, and 130 when it reaps the child first. Linux
+        // delivers the key so that Bash reports 0, which pins the wrapper
+        // there. macOS can let Bash reap the child before its own signal
+        // arrives, and each run samples that race on its own, so there the
+        // reference pins only the native continuation.
+        let native_statuses: &[&str] = if cfg!(target_os = "linux") {
+            &["0\n"]
+        } else {
+            &["0\n", "130\n"]
+        };
+        assert!(
+            native_statuses.contains(&status.as_str()),
+            "{mode}: EXIT saw a non-native status {status:?}"
+        );
+        let observed = (next_path.exists(), after_path.exists());
         if mode == "reference" {
             expectations = Some(observed);
         } else {
@@ -1647,6 +1541,76 @@ while True:
             );
         }
     }
+}
+
+/// A signal can reach Bash while the wrapper cleans up after its child, here
+/// from an `rm` that signals Bash and then dies by the same signal. The
+/// caller's EXIT handler must still run once, after cleanup (#5156).
+#[rstest]
+#[case("bash")]
+#[case("/bin/bash")]
+fn bash_script_interrupt_during_cleanup_runs_exit_handler(mut repo: TestRepo, #[case] name: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::process::ExitStatusExt;
+    let feature = repo.add_worktree("feature");
+    let shims = repo.root_path().join("cleanup-shims");
+    std::fs::create_dir(&shims).unwrap();
+    let rm = shims.join("rm");
+    std::fs::write(
+        &rm,
+        "#!/bin/sh\nif [ ! -e \"$WT_TEST_FIRED\" ]; then : > \"$WT_TEST_FIRED\"; kill -INT \"$PPID\"; /bin/rm \"$@\"; kill -INT $$; fi\nexec /bin/rm \"$@\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&rm, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let executable = repo.root_path().join("cleanup-wrapper-command");
+    std::fs::write(
+        &executable,
+        "#!/bin/sh\nprintf '%s' \"$WT_WRAPPER_TEST_TARGET\" > \"$WORKTRUNK_DIRECTIVE_CD_FILE\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let init = repo
+        .wt_command()
+        .args(["config", "shell", "init", "bash"])
+        .output()
+        .unwrap();
+    assert!(init.status.success());
+    let init_path = repo.root_path().join("wrapper-init");
+    std::fs::write(&init_path, init.stdout).unwrap();
+    let binary = recording_wrapper_binary(&repo, &executable);
+    let quote = |path: &std::path::Path| {
+        shell_escape::escape(path.to_string_lossy().into_owned().into()).into_owned()
+    };
+    let handler_path = repo.root_path().join("cleanup-handler");
+    let next_path = repo.root_path().join("cleanup-next");
+    let script = format!(
+        "source {}; trap 'pwd >> {}' EXIT; cd {}; PATH={}:$PATH; for iteration in only; do wt wrapper; printf next > {}; done",
+        quote(&init_path),
+        quote(&handler_path),
+        quote(&feature),
+        quote(&shims),
+        quote(&next_path)
+    );
+    let output = std::process::Command::new(name)
+        .args(shell_no_rc_args("bash"))
+        .args(["-c", &script])
+        .current_dir(repo.root_path())
+        .env("WORKTRUNK_BIN", &binary)
+        .env("WT_WRAPPER_TEST_TARGET", repo.root_path())
+        .env("WT_TEST_FIRED", repo.root_path().join("cleanup-fired"))
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.signal(),
+        Some(nix::sys::signal::Signal::SIGINT as i32),
+        "{output:?}"
+    );
+    assert!(repo.root_path().join("cleanup-fired").exists());
+    let handler = std::fs::read_to_string(&handler_path)
+        .unwrap_or_else(|error| panic!("EXIT handler never ran: {error}; {output:?}"));
+    assert_eq!(handler.trim(), repo.root_path().to_str().unwrap());
+    assert!(!next_path.exists());
+    assert_wrapper_directives_removed(&repo);
 }
 
 /// A subshell can report its parent's inactive EXIT trap. A wrapper must not
@@ -1687,7 +1651,8 @@ fn bash_wrapper_preserves_subshell_exit_ownership(repo: TestRepo, #[case] name: 
         let mut command = std::process::Command::new(name);
         repo.configure_wt_cmd(&mut command);
         let output = command
-            .args(["--noprofile", "--norc", "-c", &script])
+            .args(shell_no_rc_args("bash"))
+            .args(["-c", &script])
             .current_dir(repo.root_path())
             .env("WORKTRUNK_BIN", &binary)
             .env("WORKTRUNK_TEST_WRAPPER_TARGET", repo.root_path())

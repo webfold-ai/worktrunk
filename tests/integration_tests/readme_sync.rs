@@ -43,8 +43,7 @@ fn wrap_in_marker(id: &str, source_label: &str, body: &str) -> String {
 
 /// Unified pattern for all AUTO-GENERATED markers.
 /// Format: `<!-- ⚠️ AUTO-GENERATED from <id> — edit <source> to update -->`
-/// ID types: path.snap (snapshot), `cmd` (help), path#anchor (section).
-/// Content may be wrapped in ```console``` (snapshots) or unwrapped (help/sections).
+/// README markers name a docs section (`path#anchor`), with unwrapped content.
 static MARKER_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(&format!(
         r"(?s){}([^\n]+?) — edit [^\n]+ to update -->\n+([\s\S]*?)\n*{}",
@@ -72,18 +71,6 @@ static DOCS_SNAPSHOT_MARKER_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
 
 /// Regex for HASH placeholder (used by shell_wrapper tests)
 static HASH_REGEX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\[HASH\]").unwrap());
-
-/// Regex for TMPDIR paths with branch suffix (e.g., [TMPDIR]/repo.fix-auth)
-static TMPDIR_BRANCH_REGEX: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\[TMPDIR\]/repo\.([^\s/]+)").unwrap());
-
-/// Regex for TMPDIR paths without branch suffix (e.g., [TMPDIR]/repo at end or followed by space/newline)
-/// Matches [TMPDIR]/repo when followed by end-of-string, whitespace, or non-word character (but not dot)
-static TMPDIR_MAIN_REGEX: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\[TMPDIR\]/repo(\s|$)").unwrap());
-
-/// Regex for REPO placeholder
-static REPO_REGEX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\[REPO\]").unwrap());
 
 /// Regex for _REPO_ placeholder (used in insta-cmd snapshots)
 /// Matches _REPO_ followed by optional .branch suffix
@@ -191,32 +178,8 @@ static HTML_FIGURE_TO_IMAGE_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
 enum OutputFormat {
     /// Docs: framework-neutral console fence.
     DocsMarkdown,
-    /// Unwrapped: raw markdown content (help commands, doc sections)
+    /// Unwrapped: raw markdown content (doc sections)
     Unwrapped,
-}
-
-/// Marker ID type, detected from the ID string
-#[derive(Clone, Copy)]
-enum MarkerType {
-    /// Snapshot (.snap extension) - content wrapped in ```console```
-    Snapshot,
-    /// Help command (backticks) - unwrapped content
-    Help,
-    /// Doc section (#anchor) - unwrapped content
-    Section,
-}
-
-impl MarkerType {
-    /// Detect marker type from ID string
-    fn from_id(id: &str) -> Self {
-        if id.starts_with('`') && id.ends_with('`') {
-            Self::Help
-        } else if id.contains('#') {
-            Self::Section
-        } else {
-            Self::Snapshot
-        }
-    }
 }
 
 /// Parse a snapshot file, returning the user-facing output content
@@ -315,16 +278,10 @@ fn extract_command_from_snapshot(content: &str) -> Option<String> {
 ///
 /// Transforms:
 /// - `[HASH]` → `a1b2c3d`
-/// - `[TMPDIR]/repo.branch` → `../repo.branch`
-/// - `[TMPDIR]/repo` → `../repo`
-/// - `[REPO]` → `../repo`
 /// - `_REPO_` → `~/repo` (worktree path; tilde so it reads as a path, not a project name)
 /// - `_REPO_.branch` → `~/repo.branch`
 fn replace_placeholders(content: &str) -> String {
     let content = HASH_REGEX.replace_all(content, "a1b2c3d");
-    let content = TMPDIR_BRANCH_REGEX.replace_all(&content, "../repo.$1");
-    let content = TMPDIR_MAIN_REGEX.replace_all(&content, "../repo$1");
-    let content = REPO_REGEX.replace_all(&content, "../repo");
     // Handle _REPO_.branch -> ~/repo.branch and _REPO_ -> ~/repo
     REPO_UNDERSCORE_REGEX
         .replace_all(&content, |caps: &regex::Captures| {
@@ -769,109 +726,6 @@ fn test_styled_snapshot_lines_preserve_text_and_ansi_roles() {
     assert!(error.contains("unsupported ANSI foreground color Rgb(1, 2, 3)"));
 }
 
-/// Get help output for a command
-///
-/// Expected format: `wt <subcommand> --help-md` (ID includes backticks from marker)
-fn help_output(id: &str, project_root: &Path) -> Result<String, String> {
-    // Strip backticks from ID (captured by MARKER_PATTERN)
-    let command = id.trim_matches('`');
-    let args: Vec<&str> = command.split_whitespace().collect();
-    if args.is_empty() {
-        return Err("Empty command".to_string());
-    }
-
-    // Validate command format
-    if args.first() != Some(&"wt") {
-        return Err(format!("Command must start with 'wt': {}", command));
-    }
-
-    // Validate it ends with --help-md
-    if args.last() != Some(&"--help-md") {
-        return Err(format!("Command must end with '--help-md': {}", command));
-    }
-
-    // Use the already-built binary from cargo test (wt_command provides isolation)
-    let output = wt_command()
-        .env("NO_COLOR", "1") // Plain text for README
-        .args(&args[1..]) // Skip "wt" prefix
-        .current_dir(project_root)
-        .output()
-        .map_err(|e| format!("Failed to run command: {}", e))?;
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-
-    // Help goes to stdout
-    let help_output = if !stdout.is_empty() {
-        stdout.to_string()
-    } else {
-        stderr.to_string()
-    };
-
-    // Trim trailing whitespace from each line and join
-    let help_output = help_output
-        .lines()
-        .map(|line| line.trim_end())
-        .collect::<Vec<_>>()
-        .join("\n")
-        .trim()
-        .to_string();
-
-    // Format for README display:
-    // 1. Replace " - " with em dash in first line (command description)
-    // 2. Split at first ## header - synopsis in code block, rest as markdown
-    // 3. Increase heading levels in docs section (## -> ###, ### -> ####)
-    //    so they become children of the command heading (which is ##)
-    let result = if let Some(first_newline) = help_output.find('\n') {
-        let (first_line, rest) = help_output.split_at(first_newline);
-        // Replace hyphen-minus with em dash in command description
-        let first_line = first_line.replacen(" - ", " — ", 1);
-
-        if let Some(header_pos) = rest.find("\n## ") {
-            // Split at first H2 header
-            let (synopsis, docs) = rest.split_at(header_pos);
-            let docs = docs.trim_start_matches('\n');
-            // Increase heading levels so docs headings become children of command heading
-            let docs = increase_heading_levels(docs);
-            format!("```\n{}{}\n```\n\n{}", first_line, synopsis, docs)
-        } else {
-            // No documentation section, wrap everything in code block
-            format!("```\n{}{}\n```", first_line, rest)
-        }
-    } else {
-        // Single line output
-        help_output.replacen(" - ", " — ", 1)
-    };
-
-    Ok(result)
-}
-
-/// Increase markdown heading levels by one (## -> ###, ### -> ####, etc.)
-/// This makes help output headings children of the command heading in docs.
-/// Only transforms actual markdown headings, not code block content.
-fn increase_heading_levels(content: &str) -> String {
-    let mut result = Vec::new();
-    let mut in_code_block = false;
-
-    for line in content.lines() {
-        // Track code block boundaries (``` or ````+)
-        if line.trim_start().starts_with("```") {
-            in_code_block = !in_code_block;
-            result.push(line.to_string());
-            continue;
-        }
-
-        // Only transform headings outside code blocks
-        if !in_code_block && line.starts_with('#') {
-            result.push(format!("#{}", line));
-        } else {
-            result.push(line.to_string());
-        }
-    }
-
-    result.join("\n")
-}
-
 /// Extract templates from llm.rs source
 fn extract_templates(content: &str) -> std::collections::HashMap<String, String> {
     RUST_RAW_STRING_PATTERN
@@ -1001,26 +855,10 @@ fn docs_section_for_readme(id: &str, project_root: &Path) -> Result<String, Stri
     Ok(transform_docs_to_github(&section))
 }
 
-/// Get content for a README marker based on its type
-///
-/// Handles help (`cmd`) and section (#anchor) markers.
-fn generate_readme_content(
-    id: &str,
-    _current_content: &str,
-    project_root: &Path,
-) -> Result<String, String> {
-    match MarkerType::from_id(id) {
-        MarkerType::Snapshot => unreachable!("README has no snapshot markers"),
-        MarkerType::Help => help_output(id, project_root),
-        MarkerType::Section => docs_section_for_readme(id, project_root).map(|c| trim_lines(&c)),
-    }
-}
-
 /// Sync all README markers in a single pass
 ///
-/// Processes all AUTO-GENERATED markers in one regex traversal:
-/// - Help commands (`cmd`) - rendered markdown from --help-md
-/// - Doc sections (#anchor) - extracted content from docs
+/// Every AUTO-GENERATED marker in the README names a docs section (#anchor)
+/// whose content it embeds, processed in one regex traversal.
 fn sync_readme_markers(
     readme_content: &str,
     project_root: &Path,
@@ -1042,20 +880,18 @@ fn sync_readme_markers(
 
     let total = matches.len();
 
-    // Process in reverse order to preserve positions. README markers are always
-    // Help/Section (unwrapped); generated snapshot marker comments are removed
-    // when docs sections are embedded.
+    // Process in reverse order to preserve positions. Snapshot marker comments
+    // inside an embedded docs section are stripped by transform_docs_to_github.
     for (start, end, id, current) in matches.into_iter().rev() {
-        if matches!(MarkerType::from_id(&id), MarkerType::Snapshot) {
+        if !id.contains('#') {
             errors.push(format!(
-                "❌ {id}: README must not contain snapshot markers — \
-                 transform_docs_to_github should have stripped this"
+                "❌ {id}: README markers must name a docs section (#anchor)"
             ));
             continue;
         }
 
-        let expected = match generate_readme_content(&id, &current, project_root) {
-            Ok(content) => content,
+        let expected = match docs_section_for_readme(&id, project_root) {
+            Ok(content) => trim_lines(&content),
             Err(e) => {
                 errors.push(format!("❌ {}: {}", id, e));
                 continue;
@@ -1099,14 +935,10 @@ fn sync_readme_markers(
 /// 4. Trailing empty comment lines → trimmed
 fn transform_config_source_to_toml(source: &str) -> String {
     let mut result = Vec::new();
-    let mut in_code_block = false;
 
     for line in source.lines() {
-        let trimmed = line.trim();
-
         // Strip code fence markers
-        if trimmed.starts_with("```") {
-            in_code_block = !in_code_block;
+        if line.trim().starts_with("```") {
             continue;
         }
 
@@ -1351,6 +1183,7 @@ fn test_config_docs_include_all_sections() {
     // Keys that are bare scalars or internal flags, not TOML section headers
     let non_section_keys: HashSet<&str> = [
         "worktree-path",
+        "project-config",
         "skip-shell-integration-prompt",
         "skip-commit-generation-prompt",
     ]
@@ -1591,30 +1424,32 @@ fn test_config_source_templates_are_in_sync() {
 
     // Helper to replace a template section in markdown format
     let mut replace_template = |pattern: &Regex, name: &str, key: &str| {
-        if let Some(cap) = pattern.captures(&updated_content.clone()) {
-            let full_match = cap.get(0).unwrap();
-            let prefix = cap.get(1).unwrap().as_str();
-            let suffix = cap.get(2).unwrap().as_str();
+        let content = updated_content.clone();
+        let cap = pattern
+            .captures(&content)
+            .unwrap_or_else(|| panic!("{name} markers not found in src/cli/mod.rs"));
+        let full_match = cap.get(0).unwrap();
+        let prefix = cap.get(1).unwrap().as_str();
+        let suffix = cap.get(2).unwrap().as_str();
 
-            let template = templates
-                .get(name)
-                .unwrap_or_else(|| panic!("{name} not found in src/llm.rs"));
+        let template = templates
+            .get(name)
+            .unwrap_or_else(|| panic!("{name} not found in src/llm.rs"));
 
-            // Format as markdown code block
-            let replacement = format!(
-                r#"{prefix}```toml
+        // Format as markdown code block
+        let replacement = format!(
+            r#"{prefix}```toml
 [commit.generation]
 {key} = """
 {template}
 """
 ```
 {suffix}"#
-            );
+        );
 
-            if full_match.as_str() != replacement {
-                updated_content = updated_content.replace(full_match.as_str(), &replacement);
-                updated_count += 1;
-            }
+        if full_match.as_str() != replacement {
+            updated_content = updated_content.replace(full_match.as_str(), &replacement);
+            updated_count += 1;
         }
     };
 
@@ -2213,8 +2048,8 @@ fn test_skill_fragments_follow_github_slugs() {
 /// core-plugins), so a symlink anywhere in the tree — a `skills` link at the
 /// top or one nested under `reference/` — ships no content, and a symlink
 /// also materializes as a plain text file on Windows checkouts.
-/// Repo-root `skills/` stays the authored home: Gemini reads it directly, and
-/// the earlier sync stages write into it.
+/// Repo-root `skills/` stays the authored home: `.well-known/agent-skills/`
+/// links into it, and the earlier sync stages write into it.
 fn sync_plugin_skills_mirror(project_root: &Path) -> (Vec<String>, Vec<String>) {
     let mut errors = Vec::new();
     let mut updated_files = Vec::new();
@@ -2833,7 +2668,7 @@ fn test_docs_are_in_sync() {
     tag("command pages", cmd_errors, cmd_files);
 
     // Step 2: Sync standalone docs files from snapshots.
-    // README extraction in step 5 reads these, so they must be current first.
+    // README extraction in step 6 reads these, so they must be current first.
     let mut docs_errors: Vec<String> = Vec::new();
     let mut docs_files: Vec<String> = Vec::new();
     for doc_file in STANDALONE_DOC_FILES {

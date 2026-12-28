@@ -185,12 +185,8 @@ pub struct ListConfig {
     /// built-in wins over a custom header that collides with its name. The
     /// gutter type indicator always shows. A custom column omitted from a
     /// non-empty selection is hidden; with no selection, custom columns append
-    /// to the default set. Set as a TOML array in config files.
-    // TODO(list-columns-env): `WORKTRUNK__LIST__COLUMNS` is not wired up yet. The
-    // env overlay can only deliver a scalar string, which a plain `Vec<String>`
-    // rejects. When we add it, parse the scalar as TOML
-    // (`WORKTRUNK__LIST__COLUMNS='["branch", "ci"]'`) so the env form matches the
-    // config-file array exactly, rather than splitting on commas.
+    /// to the default set. Set as a TOML array, in config files and in
+    /// `WORKTRUNK__LIST__COLUMNS` alike.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub columns: Vec<String>,
 
@@ -269,9 +265,7 @@ impl Merge for ListConfig {
     }
 }
 
-/// Configuration for the `wt step commit` command
-///
-/// Also used by `wt merge` for shared settings like `stage`.
+/// Configuration for `wt step commit`, `wt step squash`, and `wt merge`
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Default, JsonSchema)]
 pub struct CommitConfig {
     /// What to stage before committing (default: all)
@@ -279,9 +273,6 @@ pub struct CommitConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stage: Option<StageMode>,
 
-    /// LLM commit message generation settings
-    ///
-    /// Nested under `[commit.generation]` in TOML.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub generation: Option<CommitGenerationConfig>,
 }
@@ -379,7 +370,7 @@ impl Merge for MergeConfig {
     }
 }
 
-/// Configuration for the `wt remove` command
+/// Configuration for `wt remove` and `wt step prune`
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Default, JsonSchema)]
 pub struct RemoveConfig {
     /// Delete the branch after removing the worktree (default: true)
@@ -452,7 +443,6 @@ pub struct SwitchConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cd: Option<bool>,
 
-    /// Picker settings for the interactive selector
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub picker: Option<SwitchPickerConfig>,
 }
@@ -476,12 +466,40 @@ impl Merge for SwitchConfig {
 /// Configuration for `wt step copy-ignored`
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Default, JsonSchema)]
 pub struct CopyIgnoredConfig {
+    /// Gitignore-style patterns selecting what `wt step copy-ignored` copies,
+    /// used in place of `.worktreeinclude` when set.
+    ///
+    /// Each entry is one `.worktreeinclude` line, read as if that file sat at
+    /// the source worktree root; selected paths must still be gitignored. An
+    /// empty list selects nothing. The most specific layer replaces the others
+    /// rather than combining with them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include: Option<Vec<String>>,
+
     /// Gitignore-style patterns to exclude from `wt step copy-ignored`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exclude: Vec<String>,
+
+    /// Skip copying when copy-on-write reflinks are not supported (default: false).
+    ///
+    /// When true, `wt step copy-ignored` skips copying on filesystems without
+    /// copy-on-write cloning (such as ext4 or NTFS) or across devices, and skips
+    /// individual files that cannot be reflinked (such as nested mounts or btrfs
+    /// `nodatacow` files) instead of falling back to a full byte copy.
+    #[serde(
+        default,
+        rename = "reflink-only",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub reflink_only: Option<bool>,
 }
 
 impl CopyIgnoredConfig {
+    /// Skip copying when copy-on-write reflinks are not supported (default: false).
+    pub fn reflink_only(&self) -> bool {
+        self.reflink_only.unwrap_or(false)
+    }
+
     pub fn merged_with(&self, other: &Self) -> Self {
         let mut exclude = self.exclude.clone();
         for pattern in &other.exclude {
@@ -489,7 +507,11 @@ impl CopyIgnoredConfig {
                 exclude.push(pattern.clone());
             }
         }
-        Self { exclude }
+        Self {
+            include: other.include.clone().or_else(|| self.include.clone()),
+            exclude,
+            reflink_only: other.reflink_only.or(self.reflink_only),
+        }
     }
 }
 
@@ -502,20 +524,12 @@ impl Merge for CopyIgnoredConfig {
 /// Configuration for `wt step` subcommands.
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Default, JsonSchema)]
 pub struct StepConfig {
-    /// Configuration for `wt step copy-ignored`.
     #[serde(
         default,
         rename = "copy-ignored",
         skip_serializing_if = "Option::is_none"
     )]
     pub copy_ignored: Option<CopyIgnoredConfig>,
-}
-
-impl StepConfig {
-    /// Returns the resolved copy-ignored config, defaulting to empty if unset.
-    pub fn copy_ignored(&self) -> CopyIgnoredConfig {
-        self.copy_ignored.clone().unwrap_or_default()
-    }
 }
 
 impl Merge for StepConfig {
@@ -595,12 +609,12 @@ pub struct UserProjectOverrides {
     #[serde(default, skip_serializing_if = "is_default")]
     pub step: StepConfig,
 
-    /// Forge platform and API hostname for the matched repositories.
+    /// Forge platform for the matched repositories.
     ///
-    /// Same shape as the repository's own `[forge]` block, which wins field by
-    /// field where both are set. Both fields describe the host rather than the
+    /// Same shape as the repository's own `[forge]` block, which wins where
+    /// both set the platform. The platform describes the host rather than the
     /// repository, so a `*` pattern keyed to a hostname is the usual way to
-    /// write them.
+    /// write it.
     #[serde(default, skip_serializing_if = "is_default")]
     pub forge: crate::config::ProjectForgeConfig,
 

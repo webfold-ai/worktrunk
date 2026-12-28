@@ -31,15 +31,28 @@ use worktrunk::path::to_posix_path;
 #[cfg(unix)]
 pub const FOREGROUND_TRACE_FILTER: &str = "worktrunk::wt_trace=debug,worktrunk::trace::emit=debug";
 
-/// Foreground wait whose INT trap runs under macOS `/bin/sh` (bash 3.2).
+/// Shell wait loop for a hook or alias fixture that a test interrupts with
+/// Ctrl-C, so its `trap ... INT` runs promptly under both `/bin/sh`
+/// implementations: dash on Linux, bash 3.2 on macOS.
 ///
-/// `while :; do sleep 0.1; done` can drop one SIGINT: the signal arrives after
-/// bash has forked the next `sleep` and before `wait_for` runs the trap
-/// (#4748). Waiting on a background `sleep` makes SIGINT interrupt the `wait`
-/// builtin, which runs the trap. One keypress still stops the child.
+/// Both shells defer SIGINT while waiting on a foreground child, so a
+/// foreground `sleep 30` holds the trap until it exits, and `while :; do sleep
+/// 0.1; done` can drop the key when it lands after the shell forks the next
+/// `sleep` and before the trap check (#4748). Waiting on a background `sleep`
+/// lets SIGINT interrupt the `wait` builtin, which runs the trap. bash 3.2 can
+/// still hold a trap pending until an in-progress `wait` returns when the key
+/// lands just before `wait` starts, so each wait lasts only `interval`, and a
+/// pending trap runs within one step. One keypress still stops the child.
 #[cfg(unix)]
 pub fn sigint_observable_wait(interval: &str) -> String {
     format!("while :; do sleep {interval} & wait $!; done")
+}
+
+/// [`sigint_observable_wait`] limited to `steps` intervals, for a fixture that
+/// must still run what follows the wait when no key arrives.
+#[cfg(unix)]
+pub fn sigint_observable_wait_bounded(interval: &str, steps: u32) -> String {
+    format!("i=0; while [ $i -lt {steps} ]; do sleep {interval} & wait $!; i=$((i+1)); done")
 }
 
 /// Child readiness may precede the parent's spawn return. Caught-signal tests
@@ -78,6 +91,23 @@ pub struct SignalJob {
 #[cfg(unix)]
 impl SignalJob {
     pub fn spawn(repo: &TestRepo, args: &[&str], stderr: std::process::Stdio) -> Self {
+        let mut command = repo.wt_command();
+        command
+            .args(args)
+            .current_dir(repo.root_path())
+            .stdout(std::process::Stdio::null())
+            .stderr(stderr);
+        Self::spawn_command(repo, command, repo.root_path().join("release"))
+    }
+
+    /// Run a caller-built wt command, such as one with a PATH wrapper, as the
+    /// job. Dropping the job writes `release`, so a fixture barrier outside
+    /// the group opens even when an assertion fails first.
+    pub fn spawn_command(
+        repo: &TestRepo,
+        mut command: std::process::Command,
+        release: std::path::PathBuf,
+    ) -> Self {
         use std::os::unix::process::CommandExt;
         // This owned, unreaped child reserves the caller group's numeric ID
         // even after wt finishes or a group interrupt kills the keeper.
@@ -92,16 +122,11 @@ impl SignalJob {
         let mut job = Self {
             child: None,
             keeper,
-            release: repo.root_path().join("release"),
+            release,
             trace: resolve_git_common_dir(repo.root_path()).join("wt/logs/trace.jsonl"),
         };
-        let mut command = repo.wt_command();
-        command.args(args);
         command
-            .current_dir(repo.root_path())
             .env("RUST_LOG", crate::common::FOREGROUND_TRACE_FILTER)
-            .stdout(std::process::Stdio::null())
-            .stderr(stderr)
             .process_group(job.group().as_raw());
         job.child = Some(command.spawn().unwrap());
         job
@@ -135,6 +160,12 @@ impl SignalJob {
             .unwrap();
         wait_for_foreground_admission(repo, &[pid]);
         nix::sys::signal::killpg(self.group(), nix::sys::signal::Signal::SIGINT).unwrap();
+    }
+
+    /// Wait for wt, then collect what its piped streams captured.
+    pub fn output(mut self) -> std::process::Output {
+        self.wait();
+        self.child.take().unwrap().wait_with_output().unwrap()
     }
 
     pub fn wait(&mut self) -> std::process::ExitStatus {
@@ -216,16 +247,8 @@ impl Drop for SignalJob {
 /// performs PTY operations. It's idempotent within a thread (safe to call
 /// multiple times on the same thread).
 ///
-/// **Preferred usage**: Use the `pty_safe` rstest fixture instead of calling directly:
-/// ```ignore
-/// use rstest::rstest;
-/// use crate::common::pty_safe;
-///
-/// #[rstest]
-/// fn test_something(_pty_safe: ()) {
-///     // PTY operations here won't cause SIGTTIN/SIGTTOU stops
-/// }
-/// ```
+/// PTY tests get this through `native_pty_system` (and `open_pty`, which calls
+/// it) rather than calling it directly.
 #[cfg(unix)]
 pub fn ignore_tty_signals() {
     use std::cell::Cell;
@@ -246,27 +269,6 @@ pub fn ignore_tty_signals() {
             .expect("failed to block SIGTTIN/SIGTTOU signals");
         blocked.set(true);
     });
-}
-
-/// Rstest fixture that blocks SIGTTIN/SIGTTOU signals before each test.
-///
-/// Use this for any test that performs PTY operations to prevent the test
-/// from being stopped when running in background process groups (e.g., Codex).
-///
-/// # Example
-/// ```ignore
-/// use rstest::rstest;
-/// use crate::common::pty_safe;
-///
-/// #[rstest]
-/// fn test_pty_interaction(_pty_safe: ()) {
-///     // PTY operations here are safe from SIGTTIN/SIGTTOU stops
-/// }
-/// ```
-#[cfg(unix)]
-#[rstest::fixture]
-pub fn pty_safe() {
-    ignore_tty_signals();
 }
 
 // =============================================================================
@@ -329,6 +331,26 @@ pub fn temp_home() -> TempDir {
     test_tempdir()
 }
 
+/// Set up push tracking so `branch.push_remote_url()` resolves a push
+/// destination.
+///
+/// `%(push:remotename)` reads the `branch.<name>.{remote,merge}` config. The
+/// remote-tracking ref that fetch/push would normally create is set up
+/// alongside it, so the fixture matches a real clone.
+pub fn setup_push_tracking(repo: &TestRepo, branch: &str, remote: &str) {
+    repo.run_git(&["config", &format!("branch.{branch}.remote"), remote]);
+    repo.run_git(&[
+        "config",
+        &format!("branch.{branch}.merge"),
+        &format!("refs/heads/{branch}"),
+    ]);
+    repo.run_git(&[
+        "update-ref",
+        &format!("refs/remotes/{remote}/{branch}"),
+        branch,
+    ]);
+}
+
 /// Canonicalize a `temp_home` for use as a base when building paths that
 /// production code will compare against the exported HOME.
 ///
@@ -376,28 +398,9 @@ pub fn repo_with_remote(mut repo: TestRepo) -> TestRepo {
     repo
 }
 
-/// Repo with default branch available for merge operations.
-///
-/// The primary worktree is already on main, so no separate worktree is needed.
-/// This fixture exists for compatibility with tests that expect it.
-///
-/// Use `#[from(repo_with_main_worktree)]` in rstest:
-/// ```ignore
-/// #[rstest]
-/// fn test_merge(#[from(repo_with_main_worktree)] mut repo: TestRepo) {
-///     let feature_wt = repo.add_worktree("feature");
-///     // primary is on main, ready for merge
-/// }
-/// ```
-#[rstest::fixture]
-pub fn repo_with_main_worktree(repo: TestRepo) -> TestRepo {
-    // Primary is already on main - no separate worktree needed
-    repo
-}
-
 /// Repo with main worktree and a feature branch with one commit.
 ///
-/// Builds on `repo_with_main_worktree`, adding a "feature" worktree with a
+/// Builds on `repo`, adding a "feature" worktree with a
 /// single commit. Access the feature worktree path via `repo.worktrees["feature"]`.
 ///
 /// Use directly or with `#[from(repo_with_feature_worktree)]` in rstest:
@@ -410,14 +413,9 @@ pub fn repo_with_main_worktree(repo: TestRepo) -> TestRepo {
 /// }
 /// ```
 #[rstest::fixture]
-pub fn repo_with_feature_worktree(mut repo_with_main_worktree: TestRepo) -> TestRepo {
-    repo_with_main_worktree.add_worktree_with_commit(
-        "feature",
-        "feature.txt",
-        "feature content",
-        "Add feature file",
-    );
-    repo_with_main_worktree
+pub fn repo_with_feature_worktree(mut repo: TestRepo) -> TestRepo {
+    repo.add_feature();
+    repo
 }
 
 /// Repo with remote and a feature branch with one commit.
@@ -470,7 +468,7 @@ pub fn repo_with_alternate_primary(repo: TestRepo) -> TestRepo {
 
 /// Repo with main worktree and a feature branch with two commits.
 ///
-/// Builds on `repo_with_main_worktree`, adding a "feature" worktree with two
+/// Builds on `repo`, adding a "feature" worktree with two
 /// commits (file1.txt and file2.txt). Useful for testing squash merges.
 /// Access the feature worktree path via `repo.worktrees["feature"]`.
 ///
@@ -483,21 +481,11 @@ pub fn repo_with_alternate_primary(repo: TestRepo) -> TestRepo {
 /// }
 /// ```
 #[rstest::fixture]
-pub fn repo_with_multi_commit_feature(mut repo_with_main_worktree: TestRepo) -> TestRepo {
-    let feature_wt = repo_with_main_worktree.add_worktree("feature");
-    repo_with_main_worktree.commit_in_worktree(
-        &feature_wt,
-        "file1.txt",
-        "content 1",
-        "feat: add file 1",
-    );
-    repo_with_main_worktree.commit_in_worktree(
-        &feature_wt,
-        "file2.txt",
-        "content 2",
-        "feat: add file 2",
-    );
-    repo_with_main_worktree
+pub fn repo_with_multi_commit_feature(mut repo: TestRepo) -> TestRepo {
+    let feature_wt = repo.add_worktree("feature");
+    repo.commit_in_worktree(&feature_wt, "file1.txt", "content 1", "feat: add file 1");
+    repo.commit_in_worktree(&feature_wt, "file2.txt", "content 2", "feat: add file 2");
+    repo
 }
 
 /// Merge test setup with a single commit on feature branch.
@@ -518,46 +506,29 @@ pub fn repo_with_multi_commit_feature(mut repo_with_main_worktree: TestRepo) -> 
 /// ```
 #[rstest::fixture]
 pub fn merge_scenario(mut repo: TestRepo) -> (TestRepo, PathBuf) {
-    // Create a feature worktree and make a commit
-    // Primary stays on main - no need for separate main worktree
-    let feature_wt = repo.add_worktree("feature");
-    std::fs::write(feature_wt.join("feature.txt"), "feature content").unwrap();
-    repo.run_git_in(&feature_wt, &["add", "feature.txt"]);
-    repo.run_git_in(&feature_wt, &["commit", "-m", "Add feature file"]);
-
-    (repo, feature_wt)
-}
-
-/// Merge test setup with multiple commits on feature branch.
-///
-/// Creates a repo with:
-/// - Primary worktree on main (unchanged)
-/// - A feature worktree with two commits: `file1.txt` and `file2.txt`
-///
-/// Returns `(repo, feature_worktree_path)`.
-///
-/// # Example
-/// ```ignore
-/// #[rstest]
-/// fn test_squash(merge_scenario_multi_commit: (TestRepo, PathBuf)) {
-///     let (repo, feature_wt) = merge_scenario_multi_commit;
-///     // feature_wt has two commits ready to squash-merge
-/// }
-/// ```
-#[rstest::fixture]
-pub fn merge_scenario_multi_commit(mut repo: TestRepo) -> (TestRepo, PathBuf) {
-    // Create a feature worktree and make multiple commits
-    // Primary stays on main - no need for separate main worktree
-    let feature_wt = repo.add_worktree("feature");
-    repo.commit_in_worktree(&feature_wt, "file1.txt", "content 1", "feat: add file 1");
-    repo.commit_in_worktree(&feature_wt, "file2.txt", "content 2", "feat: add file 2");
-
+    let feature_wt = repo.add_feature();
     (repo, feature_wt)
 }
 
 // =============================================================================
 // PTY functions
 // =============================================================================
+
+/// The activity marker `wt config state marker get` reports for the worktree
+/// at `dir`, or `""` when none is set.
+///
+/// Asserts the command succeeded: an empty marker exits 0, so a failure would
+/// otherwise read as an absent marker.
+pub fn activity_marker(repo: &TestRepo, dir: &Path) -> String {
+    let output = repo
+        .wt_command()
+        .args(["config", "state", "marker", "get"])
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "marker get failed: {output:?}");
+    String::from_utf8(output.stdout).unwrap().trim().to_string()
+}
 
 /// Returns a PTY system with platform-appropriate setup.
 ///
@@ -667,6 +638,12 @@ pub fn configure_pty_command(cmd: &mut portable_pty::CommandBuilder) {
             cmd.env("TMP", val);
         }
 
+        // PATHEXT - `which` resolves `git` to `git.exe` through it, and
+        // hooks find Git Bash from that `git`
+        if let Ok(val) = std::env::var("PATHEXT") {
+            cmd.env("PATHEXT", val);
+        }
+
         // COMSPEC (cmd.exe path) - needed by some programs
         if let Ok(val) = std::env::var("COMSPEC") {
             cmd.env("COMSPEC", val);
@@ -725,7 +702,7 @@ pub fn pass_coverage_env_to_pty_cmd(cmd: &mut portable_pty::CommandBuilder) {
 /// shell-specific parts on top:
 /// - `bin_dir` prepended to PATH, for tests that shadow a binary with a mock
 /// - Shell-specific env vars (ZDOTDIR for zsh)
-/// - Shell-specific isolation flags (--norc, --no-rcs, --no-config)
+/// - [`shell_no_rc_args`] so the shell reads no startup files
 ///
 /// Returns a CommandBuilder ready for `.arg("-c")` and `.arg(&script)`.
 #[cfg(unix)]
@@ -737,37 +714,33 @@ pub fn shell_command(
     configure_pty_command(&mut cmd);
 
     if let Some(dir) = bin_dir {
-        cmd.env(
-            "PATH",
-            format!(
-                "{}:{}",
-                dir.display(),
-                std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string())
-            ),
-        );
+        let base = std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into());
+        cmd.env("PATH", path_with_first(dir, Some(&base)));
     }
 
-    // Shell-specific setup
-    match shell {
-        "zsh" => {
-            cmd.env("ZDOTDIR", "/dev/null");
-            cmd.arg("--no-rcs");
-            cmd.arg("-o");
-            cmd.arg("NO_GLOBAL_RCS");
-            cmd.arg("-o");
-            cmd.arg("NO_RCS");
-        }
-        "bash" => {
-            cmd.arg("--norc");
-            cmd.arg("--noprofile");
-        }
-        "fish" => {
-            cmd.arg("--no-config");
-        }
-        _ => {}
+    if shell == "zsh" {
+        cmd.env("ZDOTDIR", "/dev/null");
     }
+    cmd.args(shell_no_rc_args(shell));
 
     cmd
+}
+
+/// Flags that start `shell` without reading user or system startup files, so
+/// the host's rc files can't change a test's environment or output.
+///
+/// Callers add mode flags such as `-i` or `-c` after these. zsh's `-f`
+/// (`--no-rcs`) skips every startup file except `/etc/zshenv`, which zsh
+/// always reads.
+pub fn shell_no_rc_args(shell: &str) -> &'static [&'static str] {
+    match shell {
+        "bash" => &["--noprofile", "--norc"],
+        "zsh" => &["-f"],
+        "fish" => &["--no-config"],
+        "nu" => &["--no-config-file"],
+        "powershell" | "pwsh" => &["-NoProfile"],
+        _ => panic!("no startup-file isolation flags known for shell {shell:?}"),
+    }
 }
 
 /// Simulate Git invoking wt while retaining Git's own subcommand helpers.
@@ -1259,13 +1232,6 @@ fn setup_snapshot_settings_for_paths_with_home(
 
     add_standard_env_redactions(&mut settings);
 
-    // Normalize timestamps in log filenames (format: YYYYMMDD-HHMMSS)
-    // Match: post-start-NAME-SHA-HHMMSS.log
-    settings.add_filter(
-        r"post-start-[^-]+-[0-9a-f]{7,40}-\d{6}\.log",
-        "post-start-[NAME]-[TIMESTAMP].log",
-    );
-
     add_remove_stats_byte_filter(&mut settings);
 
     // Normalize the platform shell basename so cross-platform snapshots match.
@@ -1598,6 +1564,67 @@ pub fn shell_exit_code(status: &std::process::ExitStatus) -> Option<i32> {
     }
     #[cfg(not(unix))]
     status.code()
+}
+
+/// Runs `cmd` with `stdin` while `repo`'s `config.lock` is held, releasing the
+/// lock only after `wt` has failed a `git config` write against it.
+///
+/// A lock released on a timer lets a `wt` that reaches its write late never
+/// meet it; holding it until the failed write shows up on stderr
+/// (`RUST_LOG=debug` logs each git command) means the write succeeds only if
+/// `wt` waits and retries. Git's own lock wait (Git 2.56+) is turned off so the
+/// retry exercised is `wt`'s, which older Gits rely on.
+pub fn output_with_config_lock_held(
+    repo: &TestRepo,
+    mut cmd: std::process::Command,
+    stdin: &[u8],
+) -> std::process::Output {
+    use ansi_str::AnsiStr;
+    use std::io::{BufRead, Read, Write};
+    use std::process::Stdio;
+
+    repo.run_git(&["config", "core.configLockTimeout", "0"]);
+    let lock = repo.root_path().join(".git/config.lock");
+    std::fs::write(&lock, "").unwrap();
+
+    let mut child = cmd
+        .env("RUST_LOG", "debug")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(stdin).unwrap();
+    let mut stdout_pipe = child.stdout.take().unwrap();
+    let stdout = std::thread::spawn(move || {
+        let mut stdout = Vec::new();
+        stdout_pipe.read_to_end(&mut stdout).unwrap();
+        stdout
+    });
+
+    let mut stderr = Vec::new();
+    let mut released = false;
+    for line in std::io::BufReader::new(child.stderr.take().unwrap()).split(b'\n') {
+        let line = line.unwrap();
+        let text = String::from_utf8_lossy(&line).ansi_strip().into_owned();
+        if !released && text.contains("✗ git config ") && !text.contains(" --get") {
+            std::fs::remove_file(&lock).unwrap();
+            released = true;
+        }
+        stderr.extend_from_slice(&line);
+        stderr.push(b'\n');
+    }
+    let status = child.wait().unwrap();
+    let output = std::process::Output {
+        status,
+        stdout: stdout.join().unwrap(),
+        stderr,
+    };
+    if !released {
+        std::fs::remove_file(&lock).unwrap();
+    }
+    assert!(released, "wt never met the held config.lock: {output:?}");
+    output
 }
 
 // =============================================================================

@@ -81,7 +81,7 @@ tasks:
             # rather than the tarball: pwsh aborts at startup without libicu,
             # and only the .deb declares that dependency for apt to resolve.
             if ! command -v pwsh &> /dev/null; then
-                PWSH_VERSION="7.7.0"
+                PWSH_VERSION="7.7.1"
                 URL="https://github.com/PowerShell/PowerShell/releases/download/v${PWSH_VERSION}/powershell_${PWSH_VERSION}-1.deb_amd64.deb"
                 TEMP=$(mktemp -d)
                 curl -fsSL -o "$TEMP/powershell.deb" "$URL"
@@ -94,7 +94,7 @@ tasks:
         # Nushell isn't in every web image, and the shell-integration suite
         # drives it directly.
         if ! command -v nu &> /dev/null; then
-            NU_VERSION="0.117.0"
+            NU_VERSION="0.118.0"
             DIR="nu-${NU_VERSION}-x86_64-unknown-linux-gnu"
             TEMP=$(mktemp -d)
             curl -fsSL "https://github.com/nushell/nushell/releases/download/${NU_VERSION}/${DIR}.tar.gz" \

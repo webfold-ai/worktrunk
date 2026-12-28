@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use crate::display::format_relative_time_short;
-use anyhow::{Context, bail};
+use anyhow::Context;
 use color_print::cformat;
 use dunce::canonicalize;
 use normalize_path::NormalizePath;
@@ -20,9 +20,9 @@ use worktrunk::config::{
 };
 use worktrunk::git::remote_ref::{self, RemoteRefInfo, parse_ref_url};
 use worktrunk::git::{
-    ErrorExt, ForgeKind, GitError, GitRemoteUrl, RefType, Repository, ResolvedWorktree, Selector,
-    SwitchSuggestionCtx, WorktreeId, add_hook_retry_hint, branch_tracks_ref, current_or_recover,
-    resolve_input_path,
+    ErrorCategory, ForgeKind, GitError, GitRemoteUrl, RefType, Repository, ResolvedWorktree,
+    Selector, SwitchSuggestionCtx, WorktreeId, add_hook_retry_hint, branch_tracks_ref,
+    current_or_recover, resolve_input_path,
 };
 use worktrunk::path::{canonicalize_with_parents, format_path_for_display};
 use worktrunk::shell_exec::{ShellEscapeMode, shell_cwd};
@@ -36,8 +36,7 @@ use super::resolve::{compute_worktree_path, offer_bare_repo_worktree_path_fix};
 use super::types::{CreationMethod, RefIdentity, SwitchBranchInfo, SwitchPlan, SwitchResult};
 use crate::cli::{SwitchArgs, SwitchFormat};
 use crate::commands::backup::back_up_clobbered_path_now;
-use crate::commands::command_approval::approve_hooks;
-use crate::commands::command_executor::FailureStrategy;
+use crate::commands::command_approval::approve_or_skip;
 use crate::commands::command_executor::{CommandContext, build_hook_context};
 use crate::commands::flag_pair;
 use crate::commands::hook_plan::{ApprovedHookPlan, HookPlanBuilder, register_planned};
@@ -225,14 +224,22 @@ fn choose_pr_forge(repo: &Repository) -> anyhow::Result<ForgeKind> {
     if let Some(platform_raw) = repo.configured_forge_platform() {
         match platform_raw.to_ascii_lowercase().parse::<ForgeKind>() {
             Ok(ForgeKind::GitLab) => {
-                bail!("forge.platform is set to gitlab; use mr:<number> instead of pr:<number>")
+                return Err(ErrorCategory::InvalidInput
+                    .error(
+                        "forge.platform is set to gitlab; use mr:<number> instead of pr:<number>",
+                    )
+                    .into());
             }
             Ok(platform) => return Ok(platform),
-            Err(_) => bail!(
-                "Invalid forge.platform value `{platform_raw}` (from `[forge]` in project \
-                 config or a `[projects]` entry in user config); \
-                 expected one of: github, gitlab, gitea, azure-devops"
-            ),
+            Err(_) => {
+                return Err(ErrorCategory::InvalidInput
+                    .error(format!(
+                        "Invalid forge.platform value `{platform_raw}` (from `[forge]` in project \
+                     config or a `[projects]` entry in user config); \
+                     expected one of: github, gitlab, gitea, azure-devops"
+                    ))
+                    .into());
+            }
         }
     }
 
@@ -256,7 +263,9 @@ fn choose_pr_forge(repo: &Repository) -> anyhow::Result<ForgeKind> {
         return Ok(ForgeKind::AzureDevOps);
     }
     if has_forge(ForgeKind::GitLab) {
-        bail!("Detected GitLab remote; use mr:<number> instead of pr:<number>")
+        return Err(ErrorCategory::InvalidInput
+            .error("Detected GitLab remote; use mr:<number> instead of pr:<number>")
+            .into());
     }
 
     // No recognisable forge remote. Use the primary remote (raw URL — `insteadOf`
@@ -274,7 +283,7 @@ fn choose_pr_forge(repo: &Repository) -> anyhow::Result<ForgeKind> {
         return Ok(ForgeKind::GitHub);
     };
 
-    if remote_ref::gitea::is_authed_for(&host)? && !remote_ref::github::is_authed_for(&host) {
+    if remote_ref::gitea::is_authed_for(&host) && !remote_ref::github::is_authed_for(&host) {
         Ok(ForgeKind::Gitea)
     } else {
         Ok(ForgeKind::GitHub)
@@ -292,13 +301,13 @@ fn fetch_ref_info(
     forge: ForgeKind,
     number: u32,
     repo: &Repository,
-    url_host: Option<&str>,
+    pr_url_arg: Option<&str>,
 ) -> anyhow::Result<RemoteRefInfo> {
     let _watchdog = worktrunk::progress::Watchdog::start(
         &format!("the {} lookup", forge.ref_type().name()),
         None,
     );
-    remote_ref::fetch_info(forge, number, repo, url_host)
+    remote_ref::fetch_info(forge, number, repo, pr_url_arg)
 }
 
 /// Resolve a remote ref (PR or MR) through the selected forge.
@@ -307,7 +316,7 @@ fn resolve_remote_ref(
     forge: ForgeKind,
     number: u32,
     create: bool,
-    url_host: Option<&str>,
+    pr_url_arg: Option<&str>,
 ) -> anyhow::Result<ResolvedTarget> {
     let ref_type = forge.ref_type();
     let symbol = ref_type.symbol();
@@ -318,7 +327,7 @@ fn resolve_remote_ref(
         progress_message(cformat!("Fetching {} {symbol}{number}...", ref_type.name()))
     );
 
-    let info = fetch_ref_info(forge, number, repo, url_host)?;
+    let info = fetch_ref_info(forge, number, repo, pr_url_arg)?;
 
     // Display context with URL (as gutter under fetch progress)
     eprintln!("{}", format_with_gutter(&format_ref_context(&info), None));
@@ -480,28 +489,29 @@ fn resolve_fork_ref(
             let urls =
                 worktrunk::git::remote_ref::gitlab::fetch_gitlab_project_urls(info, repo_root)?;
             let target_url = urls.target_url.ok_or_else(|| {
-                anyhow::anyhow!(
+                ErrorCategory::ExternalFailed.error(format!(
                     "{} is from a fork but glab didn't provide target project URL; \
                      upgrade glab or checkout the fork branch manually",
                     ref_type.display(number)
-                )
+                ))
             })?;
             // find_remote_by_url matches by (host, owner, repo); ssh vs https
             // doesn't matter (test_find_remote_by_url_cross_protocol).
             let remote = repo.find_remote_by_url(&target_url).ok_or_else(|| {
-                anyhow::anyhow!(
+                ErrorCategory::InvalidInput.error(format!(
                     "No remote found for target project; \
                      add a remote pointing to {} (e.g., `git remote add upstream {}`)",
-                    target_url,
-                    target_url
-                )
+                    target_url, target_url
+                ))
             })?;
             if urls.fork_push_url.is_none() {
-                anyhow::bail!(
-                    "{} is from a fork but glab didn't provide source project URL; \
+                return Err(ErrorCategory::ExternalFailed
+                    .error(format!(
+                        "{} is from a fork but glab didn't provide source project URL; \
                      upgrade glab or checkout the fork branch manually",
-                    ref_type.display(number)
-                );
+                        ref_type.display(number)
+                    ))
+                    .into());
             }
             (urls.fork_push_url, remote)
         }
@@ -548,8 +558,10 @@ fn parse_ref_shortcut(input: &str) -> Option<(RefType, u32, Option<String>)> {
         .strip_prefix("pr:")
         .and_then(|s| s.parse::<u32>().ok())
     {
-        // Only a GitHub `/pull/N` URL names a host; literal `pr:N` doesn't.
-        return Some((RefType::Pr, number, remote_ref::github_pull_url_host(input)));
+        // A GitHub `/pull/N` URL goes to `gh` whole, so it names the
+        // repository; literal `pr:N` leaves that to `gh`.
+        let pr_url_arg = remote_ref::github_pull_url_repo(input).map(|_| input.trim().to_string());
+        return Some((RefType::Pr, number, pr_url_arg));
     }
     if let Some(number) = shortcut
         .strip_prefix("mr:")
@@ -580,12 +592,15 @@ fn resolve_base_ref(
     repo: &Repository,
     base: &str,
 ) -> anyhow::Result<(String, Option<(String, String)>)> {
-    if let Some((ref_type, number, url_host)) = parse_ref_shortcut(base) {
+    if let Some((ref_type, number, pr_url_arg)) = parse_ref_shortcut(base) {
+        // Fail closed on a malformed project config, as
+        // `resolve_ref_shortcut_target` does: `forge.platform` lives there.
+        repo.project_config()?;
         let forge = match ref_type {
             RefType::Pr => choose_pr_forge(repo)?,
             RefType::Mr => ForgeKind::GitLab,
         };
-        return resolve_remote_ref_as_base(repo, forge, number, url_host.as_deref());
+        return resolve_remote_ref_as_base(repo, forge, number, pr_url_arg.as_deref());
     }
 
     let selector = repo.expand_selector(base)?;
@@ -617,7 +632,7 @@ fn resolve_remote_ref_as_base(
     repo: &Repository,
     forge: ForgeKind,
     number: u32,
-    url_host: Option<&str>,
+    pr_url_arg: Option<&str>,
 ) -> anyhow::Result<(String, Option<(String, String)>)> {
     let ref_type = forge.ref_type();
     let symbol = ref_type.symbol();
@@ -630,7 +645,7 @@ fn resolve_remote_ref_as_base(
         ))
     );
 
-    let info = fetch_ref_info(forge, number, repo, url_host)?;
+    let info = fetch_ref_info(forge, number, repo, pr_url_arg)?;
     eprintln!("{}", format_with_gutter(&format_ref_context(&info), None));
 
     if !info.is_cross_repo {
@@ -682,7 +697,7 @@ fn resolve_ref_shortcut_target(
 ) -> anyhow::Result<Option<ResolvedTarget>> {
     // `pr:N` dispatches to GitHub, Gitea, or Azure DevOps based on remotes;
     // `mr:N` to GitLab. Forge PR/MR web URLs normalise to the same shortcuts.
-    let Some((ref_type, number, url_host)) = parse_ref_shortcut(branch) else {
+    let Some((ref_type, number, pr_url_arg)) = parse_ref_shortcut(branch) else {
         return Ok(None);
     };
     // Fail closed on a malformed project config before choosing a forge:
@@ -700,7 +715,7 @@ fn resolve_ref_shortcut_target(
         RefType::Pr => choose_pr_forge(repo)?,
         RefType::Mr => ForgeKind::GitLab,
     };
-    resolve_remote_ref(repo, forge, number, create, url_host.as_deref()).map(Some)
+    resolve_remote_ref(repo, forge, number, create, pr_url_arg.as_deref()).map(Some)
 }
 
 /// Decide how a new worktree for `branch` gets created, validating
@@ -751,9 +766,9 @@ fn creation_method(
                     "Branch <bold>{branch}</> exists on remote ({remote_ref}); creating new branch from base instead"
                 ))
             );
-            // `--foreground` is required: background removal leaves a placeholder
-            // directory at the original path (to keep shell PWD valid), which
-            // would block the subsequent `wt switch` with "Directory already exists".
+            // `--foreground` is required: when background removal can't rename the
+            // worktree into the trash, it deletes the worktree about a second
+            // later, and until then the path would be occupied.
             let remove_cmd = suggest_command("remove", &[branch], &["--foreground"]);
             let switch_cmd = suggest_command("switch", &[branch], &[]);
             eprintln!(
@@ -847,10 +862,24 @@ fn validate_worktree_creation(
     // worktree; the backup itself happens at execution time so a path that
     // races in after planning is still moved atomically (see
     // `back_up_clobbered_path`).
-    if !path.exists() {
+    //
+    // An empty directory holds nothing to back up, and `git worktree add`
+    // builds in one. `wt remove` leaves one for about a second when the shell
+    // stood in the worktree (see `build_remove_placeholder_command`); its
+    // delayed `rmdir` then finds the new worktree's files and leaves it alone.
+    if !path.exists() || is_empty_directory(path) {
         return Ok(false);
     }
     if clobber {
+        // The backup would carry a worktree inside the directory along,
+        // leaving git listing it as prunable.
+        if let Some(nested) = repo.worktree_nested_in(path)? {
+            return Err(GitError::WorktreeContainsWorktree {
+                name: worktrunk::path::format_path_for_display(path),
+                nested,
+            }
+            .into());
+        }
         return Ok(true);
     }
     let is_create = matches!(
@@ -867,6 +896,13 @@ fn validate_worktree_creation(
         from_path_flag,
     }
     .into())
+}
+
+/// Whether `path` is a directory, not a symlink to one, with nothing in it.
+fn is_empty_directory(path: &Path) -> bool {
+    path.symlink_metadata()
+        .is_ok_and(|metadata| metadata.is_dir())
+        && std::fs::read_dir(path).is_ok_and(|mut entries| entries.next().is_none())
 }
 
 /// Set up a local branch and its worktree for a fork PR or MR.
@@ -1030,9 +1066,9 @@ fn plan_switch(
             {
                 let existing = format_path_for_display(&path);
                 let requested = format_path_for_display(requested);
-                bail!(cformat!(
+                return Err(ErrorCategory::InvalidInput.error(cformat!(
                     "<bold>{name}</> already has a worktree @ <bold>{existing}</>, not <bold>{requested}</>; to switch to it, run without <bold>--path</>"
-                ));
+                )).into());
             }
             return Ok(SwitchPlan::Existing {
                 path: operational_worktree_path(path),
@@ -1111,9 +1147,9 @@ fn reject_path_overlapping_worktrees(repo: &Repository, requested: &Path) -> any
                 continue;
             }
             let requested = format_path_for_display(&requested);
-            bail!(cformat!(
+            return Err(ErrorCategory::InvalidInput.error(cformat!(
                 "<bold>--path {requested}</> is the repository's git directory; choose a directory outside the repository and its worktrees"
-            ));
+            )).into());
         }
         let relation = if existing.starts_with(&requested) {
             "contains"
@@ -1124,9 +1160,9 @@ fn reject_path_overlapping_worktrees(repo: &Repository, requested: &Path) -> any
         };
         let requested = format_path_for_display(&requested);
         let existing = format_path_for_display(&existing);
-        bail!(cformat!(
+        return Err(ErrorCategory::InvalidInput.error(cformat!(
             "<bold>--path {requested}</> {relation} <bold>{existing}</>; choose a directory outside the repository and its worktrees"
-        ));
+        )).into());
     }
     Ok(())
 }
@@ -1162,8 +1198,11 @@ fn execute_switch(
             branch,
             new_previous,
         } => {
+            // Compare the worktree containing the cwd, so running from a
+            // subdirectory of the target counts as already being there.
             let already_at_worktree = std::env::current_dir()
                 .ok()
+                .and_then(|current| repo.worktree_at(current).root().ok())
                 .is_some_and(|current| same_worktree_path(&current, &path));
 
             // Only update switch history when actually switching worktrees.
@@ -1525,7 +1564,6 @@ fn detect_branch_namespace_conflict(repo: &Repository, branch: &str) -> Option<S
 }
 
 /// Classify a failed `git worktree add` before inspecting any further Git state.
-/// Interruptions retain their native error beneath a single-line context.
 /// Ordinary failures identify namespace conflicts or render the command output.
 ///
 /// Regular branch creation inspects whether the failed add left its `-b` branch
@@ -1537,9 +1575,6 @@ fn worktree_creation_error(
     base_branch: Option<String>,
     inspect_leftover: bool,
 ) -> anyhow::Error {
-    if err.interrupt_signal().is_some() {
-        return err.context("Worktree creation interrupted");
-    }
     // Git stores refs as paths, so `release` and `release/2026.4` cannot coexist.
     if let Some(conflicting) = detect_branch_namespace_conflict(repo, &branch) {
         return GitError::BranchNamespaceConflict {
@@ -1667,7 +1702,17 @@ struct SwitchOptions<'a> {
     format: crate::cli::SwitchFormat,
 }
 
-/// Run pre-switch hooks before worktree creation, returning whether any ran.
+/// What came of the `pre-switch` hooks.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PreSwitchOutcome {
+    Ran,
+    NoneToRun,
+    /// The user declined the project's commands, which skips every hook of the
+    /// switch, not only these.
+    Declined,
+}
+
+/// Run pre-switch hooks before worktree creation.
 ///
 /// `target` is the destination as resolved before the hooks, so
 /// `{{ branch }}`, `{{ target }}`, and `{{ target_worktree_path }}` describe
@@ -1683,9 +1728,9 @@ fn run_pre_switch_hooks(
     config: &UserConfig,
     target: &SwitchTarget,
     yes: bool,
-) -> anyhow::Result<bool> {
+) -> anyhow::Result<PreSwitchOutcome> {
     let current_wt = repo.current_worktree();
-    let current_path = current_wt.path().to_path_buf();
+    let current_path = current_wt.root()?;
     // A detached destination has no branch, which leaves `branch` and
     // `target` unset (issue #4009).
     let dest_branch = target.branch();
@@ -1695,8 +1740,12 @@ fn run_pre_switch_hooks(
     };
     let pre_ctx = CommandContext::new(repo, config, dest_branch, &current_path, yes);
 
-    if !approve_hooks(&pre_ctx, &[HookType::PreSwitch])? {
-        return Ok(false);
+    if !approve_or_skip(
+        &pre_ctx,
+        &[HookType::PreSwitch],
+        "Commands declined, switching without hooks",
+    )? {
+        return Ok(PreSwitchOutcome::Declined);
     }
     // Base vars: source (where the user currently is). Target vars and
     // Active overrides come from the destination worktree if it exists —
@@ -1728,11 +1777,12 @@ fn run_pre_switch_hooks(
     }
     let extra_vars = vars.as_extra_vars();
 
-    execute_hook(
-        &pre_ctx,
-        HookType::PreSwitch,
-        &extra_vars,
-        FailureStrategy::FailFast,
+    Ok(
+        if execute_hook(&pre_ctx, HookType::PreSwitch, &extra_vars)? {
+            PreSwitchOutcome::Ran
+        } else {
+            PreSwitchOutcome::NoneToRun
+        },
     )
 }
 
@@ -1886,11 +1936,12 @@ fn capture_switch_source(repo: &Repository, is_recovered: bool) -> (String, Stri
 /// its own copy of that call.
 ///
 /// The picker-vs-argument differences are field values, not separate code: the
-/// picker passes `verify: true`, `yes: false`, `suggestion_ctx: None`, and
-/// `shell_integration_binary: None`. It threads `execute` / `execute_args`
-/// through from `wt switch -x <cmd>` (no branch), and — like the argument path
-/// — captures the pre-switch source worktree, so a picked worktree runs the
-/// command and resolves its `{{ base }}` exactly as the argument path does.
+/// picker passes `suggestion_ctx: None` and `shell_integration_binary: None`.
+/// It threads `verify` / `yes` (`--no-hooks`, `--yes`) and `execute` /
+/// `execute_args` through from `wt switch` with no branch, and — like the
+/// argument path — captures the pre-switch source worktree, so a picked
+/// worktree runs the command and resolves its `{{ base }}` exactly as the
+/// argument path does.
 /// Source capture is no longer a divergence axis: both entry points always
 /// capture, with `is_recovered` the only thing that suppresses it.
 pub(crate) struct SwitchPipeline<'a> {
@@ -1990,14 +2041,20 @@ impl SwitchPipeline<'_> {
         // the source worktree is gone, nothing to run hooks against. `yes` is
         // the single switch-wide flag, so the picker (no `--yes`) and the
         // argument path gate `pre-switch` hooks identically.
-        let hooks_ran =
-            verify && !is_recovered && run_pre_switch_hooks(repo, config, &target, yes)?;
+        let pre_switch = if verify && !is_recovered {
+            run_pre_switch_hooks(repo, config, &target, yes)?
+        } else {
+            PreSwitchOutcome::NoneToRun
+        };
+        // One decline covers the operation: without this, the `post-switch` and
+        // `pre-start` hooks would still run, or prompt again.
+        let verify = verify && pre_switch != PreSwitchOutcome::Declined;
 
         // A hook may have fetched or created what the argument names, and
         // `repo` cached the refs and worktrees it read before the hook ran. So
         // plan against a fresh repository, locating the argument again there.
         let refreshed;
-        let (repo, target) = if hooks_ran {
+        let (repo, target) = if pre_switch == PreSwitchOutcome::Ran {
             refreshed = Repository::at(repo.discovery_path())?;
             let target = SwitchTarget::locate(&refreshed, identifier, create, target.remote_ref)?;
             (&refreshed, target)
@@ -2089,18 +2146,13 @@ impl SwitchPipeline<'_> {
             // --execute, show hints only — don't interrupt with a prompt. Skip when
             // change_dir is false (the user opted out of cd, so shell integration
             // is irrelevant) and on the picker path (no `binary_name`).
-            // Best-effort: don't fail the switch if the offer fails, but stop on
-            // cancellation.
+            // Best-effort: don't fail the switch if the offer fails.
             if let Some(binary_name) = shell_integration_binary
                 && change_dir
                 && !is_shell_integration_active()
             {
                 let skip_prompt = execute.is_some();
-                if let Err(err) = prompt_shell_integration(repo, config, binary_name, skip_prompt)
-                    && err.interrupt_signal().is_some()
-                {
-                    return Err(err);
-                }
+                let _ = prompt_shell_integration(repo, config, binary_name, skip_prompt);
             }
 
             // Build template vars for base/target context (used by both hooks and
@@ -2299,6 +2351,8 @@ pub fn handle_switch_command(args: SwitchArgs, yes: bool) -> anyhow::Result<()> 
             args.format,
             args.execute.as_deref(),
             &args.execute_args,
+            verify,
+            yes,
         );
     };
 

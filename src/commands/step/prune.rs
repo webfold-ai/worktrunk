@@ -13,9 +13,8 @@
 //! both removals and skip lines means a single worker (`RAYON_NUM_THREADS=1`)
 //! reproduces the serial total order the deterministic-output tests pin. The
 //! first failing removal
-//! flips an abort flag that drains the remaining queue unexecuted; the
-//! command's cancellation latch also stops admission before an interrupted
-//! sibling's cleanup completes. The
+//! flips an abort flag that drains the remaining queue unexecuted; a signal wt
+//! receives also stops admission, before the running hooks finish. The
 //! current worktree is removed last, after the fan-out, because its removal
 //! cd's the shell to the primary. Completed removals travel with execution
 //! errors through the worker channel, so aborting a scan or removal preserves
@@ -37,7 +36,7 @@ use rayon::prelude::*;
 use worktrunk::HookType;
 use worktrunk::config::{Approvals, ProjectConfig, ProjectId, UserConfig};
 use worktrunk::git::{
-    BranchDeletionMode, GitError, IntegrationReason, RefSnapshot, Repository, WorktreeInfo,
+    BranchDeletionMode, IntegrationReason, RefSnapshot, Repository, WorktreeInfo,
 };
 use worktrunk::path::format_path_for_display;
 use worktrunk::styling::{
@@ -52,19 +51,6 @@ use super::super::hooks::HookAnnouncer;
 use super::super::repository_ext::{RemoveTarget, RepositoryCliExt};
 use super::super::worktree::{BranchFate, RemovalPlan};
 use crate::output::{BackgroundFallbackMode, RemovalExecution, handle_remove_output};
-
-/// Stop queued removals and retain cancellation independently of which error
-/// supplies the command's diagnostic. Captures do not publish this themselves.
-fn abort_removals(_error: &anyhow::Error, abort: &AtomicBool) {
-    #[cfg(unix)]
-    {
-        use worktrunk::git::ErrorExt as _;
-        if let Some(signal) = _error.interrupt_signal() {
-            worktrunk::signal_forwarder::cancel_foreground(signal);
-        }
-    }
-    abort.store(true, Ordering::Relaxed);
-}
 
 /// A candidate worktree or branch selected for removal.
 #[derive(Clone)]
@@ -252,6 +238,8 @@ fn prune_summary(candidates: &[Candidate]) -> String {
 struct RemovalContext<'a> {
     repo: &'a Repository,
     foreground: bool,
+    /// `--reap`: kill processes under each removed worktree first.
+    reap: bool,
     hook_plan: &'a ApprovedHookPlan,
     /// Keeps background removal output and skip messages out of a foreground
     /// spinner's terminal window. Shared guards do not serialize background
@@ -325,9 +313,7 @@ fn try_remove(
         )
     };
     #[cfg(unix)]
-    if let Some(signal) = worktrunk::signal_forwarder::operation_interrupt_signal() {
-        return Err(worktrunk::git::WorktrunkError::Interrupted { signal, hint: None }.into());
-    }
+    worktrunk::signal_forwarder::check_cancelled()?;
 
     if matches!(candidate.kind, CandidateKind::StaleDetached) {
         // Name the stale entry rather than sweeping the repository, so a
@@ -377,6 +363,7 @@ fn try_remove(
             Some(fate)
         }
     };
+    crate::commands::remove::maybe_reap_result(&plan, ctx.reap);
     let fate = handle_remove_output(&plan, execution, stdin, ctx.hook_plan, true, &mut announcer)
         .map_err(|failure| failure.map_result(completed_fate))?;
     let completed = completed_fate(fate);
@@ -421,8 +408,8 @@ struct CheckOutcome {
     plan: Option<RemovalPlan>,
     /// Whether the item passed the removability gate (see `plan`).
     removable: bool,
-    /// The checkout that made planning refuse this item. Unlike dirty or
-    /// locked, `wt list` doesn't show it, so the scan reports the skip.
+    /// A worktree inside this item's directory, which keeps the item. Unlike
+    /// dirty or locked, `wt list` doesn't show it, so the scan reports the skip.
     contains_worktree: Option<PathBuf>,
     /// What the removal takes, carried onto [`Candidate::deletes_branch`].
     deletes_branch: bool,
@@ -440,6 +427,7 @@ fn check_one(
     integration_target: &str,
     worktrees: &[WorktreeInfo],
     current_path: &Path,
+    deletion_mode: BranchDeletionMode,
     min_age_duration: Duration,
     ref_write_times: &RefWriteTimes,
     now_secs: u64,
@@ -469,13 +457,13 @@ fn check_one(
         }
         _ => None,
     };
-    let planned = if stale_detached.is_some() {
+    let plan = if stale_detached.is_some() {
         None
     } else {
-        Some(match &item.source {
+        match &item.source {
             CheckSource::Orphan => repo.prepare_worktree_removal(
                 RemoveTarget::BranchOnly(item.integration_ref.clone()),
-                BranchDeletionMode::SafeDelete,
+                deletion_mode,
                 false,
                 current_path,
                 Some(worktrees),
@@ -492,23 +480,28 @@ fn check_one(
                     // when the entry is prunable, so a stale entry plans its
                     // prune.
                     RemoveTarget::WorktreePath(wt.path.clone()),
-                    BranchDeletionMode::SafeDelete,
+                    deletion_mode,
                     false,
                     current_path,
                     Some(worktrees),
                     Some(snapshot),
                 )
             }
-        })
+        }
+        .ok()
     };
-    let contains_worktree = planned
+    // Prune picks its own targets, so it leaves one whose directory holds
+    // another worktree: removing it would take along a worktree prune didn't
+    // pick. `wt remove` and `wt merge` remove such a worktree when named. A
+    // lookup that fails keeps the item, like a plan that fails.
+    let nested = plan
         .as_ref()
-        .and_then(|planned| planned.as_ref().err())
-        .and_then(|error| match error.downcast_ref::<GitError>() {
-            Some(GitError::WorktreeContainsWorktree { nested, .. }) => Some(nested.clone()),
-            _ => None,
-        });
-    let plan = planned.and_then(Result::ok);
+        .and_then(RemovalPlan::removed_worktree_path)
+        .map(|path| repo.worktree_nested_in(path));
+    let (plan, contains_worktree) = match nested {
+        None | Some(Ok(None)) => (plan, None),
+        Some(found) => (None, found.ok().flatten()),
+    };
     let removable = match stale_detached {
         Some(wt) => matches!(repo.stale_worktree_work(&wt.path), Ok(None)),
         None => plan.is_some(),
@@ -516,7 +509,9 @@ fn check_one(
     let deletes_branch = plan.as_ref().is_some_and(RemovalPlan::deletes_branch);
     let age = if min_age_duration > Duration::ZERO {
         match &item.source {
-            CheckSource::Linked { wt_idx } => worktree_age(repo, &worktrees[*wt_idx], now_secs)?,
+            CheckSource::Linked { wt_idx } => {
+                Some(worktree_age(repo, &worktrees[*wt_idx], now_secs)?)
+            }
             CheckSource::Orphan => Some(orphan_branch_age(
                 repo,
                 &item.integration_ref,
@@ -606,8 +601,9 @@ fn candidate_fields(
     }
 }
 
-/// Walk the worktree list and the local branch list to build the set of
-/// candidates whose integration status needs checking.
+/// Walk the worktree list — and, when `include_orphans` is true, the local
+/// branch list — to build the set of candidates whose integration status needs
+/// checking.
 ///
 /// Returns the items in a deterministic order: worktree entries first
 /// (preserving `worktrees` order), then orphan branches.
@@ -615,18 +611,12 @@ fn gather_check_items(
     repo: &Repository,
     worktrees: &[WorktreeInfo],
     default_branch: Option<&str>,
+    include_orphans: bool,
 ) -> anyhow::Result<Vec<CheckItem>> {
     let mut check_items: Vec<CheckItem> = Vec::new();
-    // Track branches seen via worktree entries so we don't double-count
-    // in the orphan branch scan below.
-    let mut seen_branches: HashSet<String> = HashSet::new();
     let is_bare = repo.is_bare().context("checking whether repo is bare")?;
 
     for (idx, wt) in worktrees.iter().enumerate() {
-        if let Some(branch) = &wt.branch {
-            seen_branches.insert(branch.clone());
-        }
-
         if wt.locked.is_some() {
             continue;
         }
@@ -675,17 +665,25 @@ fn gather_check_items(
         });
     }
 
-    for branch in repo.all_branches().context("listing branches")? {
-        if seen_branches.contains(&branch) {
-            continue;
+    if include_orphans {
+        // Track branches seen via worktree entries so we don't double-count
+        // them in the orphan branch scan below.
+        let seen_branches: HashSet<&str> = worktrees
+            .iter()
+            .filter_map(|wt| wt.branch.as_deref())
+            .collect();
+        for branch in repo.all_branches().context("listing branches")? {
+            if seen_branches.contains(branch.as_str()) {
+                continue;
+            }
+            if default_branch == Some(branch.as_str()) {
+                continue;
+            }
+            check_items.push(CheckItem {
+                integration_ref: branch,
+                source: CheckSource::Orphan,
+            });
         }
-        if default_branch == Some(branch.as_str()) {
-            continue;
-        }
-        check_items.push(CheckItem {
-            integration_ref: branch,
-            source: CheckSource::Orphan,
-        });
     }
 
     Ok(check_items)
@@ -695,12 +693,9 @@ fn gather_check_items(
 ///
 /// Tries `git_dir.created()` first; on filesystems that don't track creation
 /// time (e.g. older ext4) falls back to the `commondir` mtime, which git
-/// touches when the worktree is first created.
-fn worktree_age(
-    repo: &Repository,
-    wt: &WorktreeInfo,
-    now_secs: u64,
-) -> anyhow::Result<Option<Duration>> {
+/// touches when the worktree is first created. A worktree with neither counts
+/// as new, so the guard skips it rather than prune one it can't age.
+fn worktree_age(repo: &Repository, wt: &WorktreeInfo, now_secs: u64) -> anyhow::Result<Duration> {
     let wt_tree = repo.worktree_at(&wt.path);
     let git_dir = wt_tree.git_dir().context("resolving worktree git dir")?;
     let metadata = fs::metadata(&git_dir).context("Failed to read worktree git dir")?;
@@ -708,15 +703,12 @@ fn worktree_age(
         .created()
         .or_else(|_| fs::metadata(git_dir.join("commondir")).and_then(|m| m.modified()));
 
-    let Ok(created) = created else {
-        return Ok(None);
-    };
-    let Ok(created_epoch) = created.duration_since(std::time::UNIX_EPOCH) else {
-        return Ok(None);
-    };
-    Ok(Some(Duration::from_secs(
-        now_secs.saturating_sub(created_epoch.as_secs()),
-    )))
+    let created_epoch = created
+        .ok()
+        .and_then(|created| created.duration_since(std::time::UNIX_EPOCH).ok());
+    Ok(created_epoch.map_or(Duration::ZERO, |created| {
+        Duration::from_secs(now_secs.saturating_sub(created.as_secs()))
+    }))
 }
 
 /// Resolve the age of an orphan branch from when its oldest reflog entry was
@@ -1005,23 +997,32 @@ fn unapproved_for_hook(
 
 /// Remove worktrees and branches integrated into the default branch.
 ///
-/// Handles four cases: live worktrees with branches (removed + branch deleted),
-/// detached HEAD worktrees (directory removed, no branch to delete), stale worktree
-/// entries (pruned + branch deleted), and orphan branches without worktrees (deleted).
+/// Handles four cases: live worktrees with branches (removed, and branch deleted
+/// unless kept), detached HEAD worktrees (directory removed, no branch to delete),
+/// stale worktree entries (pruned, and branch deleted unless kept), and orphan
+/// branches without worktrees (deleted unless branches are kept).
 /// Skips the main/primary worktree, locked worktrees, and worktrees younger than
 /// `min_age`. Removes the current worktree last to trigger cd to primary.
 pub fn step_prune(
     dry_run: bool,
     yes: bool,
     min_age: &str,
-    foreground: bool,
+    removal: &crate::cli::RemovalFlags,
     format: crate::cli::SwitchFormat,
 ) -> anyhow::Result<()> {
     let min_age_duration =
         humantime::parse_duration(min_age).context("Invalid --min-age duration")?;
+    crate::commands::remove::reject_reap_off_unix(removal.reap)?;
+    let verify = removal.hooks.resolve();
 
     let repo = Repository::current()?;
     let config = UserConfig::load().context("Failed to load config")?;
+    let project_id_owned = repo.project_identifier().ok();
+    let project_id = project_id_owned.as_ref();
+    // `--[no-]delete-branch` over `[remove] delete-branch`, resolved as
+    // `wt remove` resolves it.
+    let deletion_mode =
+        BranchDeletionMode::from_flags(!removal.delete_branch(&config, project_id), false);
 
     // Capture once at command entry. Reused for every per-branch
     // `integration_reason` probe later in this function.
@@ -1048,9 +1049,16 @@ pub fn step_prune(
     // Broad set of things that might be prunable. The parallel pass below
     // narrows this down via integration + removability + age, leaving the
     // exact worktrees prune will attempt to remove for the hook approval gate.
+    // Deleting the branch is an orphan's only action, so keeping branches
+    // skips orphan enumeration altogether.
     let check_items = {
         let _span = Span::new("prune-gather");
-        gather_check_items(&repo, worktrees, default_branch.as_deref())?
+        gather_check_items(
+            &repo,
+            worktrees,
+            default_branch.as_deref(),
+            !deletion_mode.should_keep(),
+        )?
     };
     // Read before any removal, since prune's own deletions rewrite the files
     // these times come from.
@@ -1088,6 +1096,7 @@ pub fn step_prune(
                             integration_target_ref,
                             worktrees,
                             current_path_ref,
+                            deletion_mode,
                             min_age_duration,
                             ref_write_times_ref,
                             now_secs,
@@ -1151,6 +1160,8 @@ pub fn step_prune(
     // would otherwise deadlock against an approval prompt the moment the
     // first positive arrives, so instead:
     //
+    //   * With `--no-hooks`: no hooks run, so project config and approvals
+    //     are not loaded (matches `wt remove --no-hooks`).
     //   * With `--yes`: every project command is auto-approved, the plan
     //     runs in full (matches `wt remove --yes`).
     //   * Without `--yes`: already-approved project commands run; a
@@ -1158,80 +1169,93 @@ pub fn step_prune(
     //     SKIPPED with `(approval required)` and a hint to pre-approve
     //     (`wt config approvals add`) or remove individually
     //     (`wt -C <wt> remove`). Unapproved hooks never run silently.
-    let project_id_owned = repo.project_identifier().ok();
-    let project_id = project_id_owned.as_ref();
-    let project_config = repo.load_project_config()?;
-    let approvals = if yes {
-        Approvals::default()
-    } else {
-        Approvals::load().context("Failed to load approvals")?
-    };
-    let (pre_remove_unapproved, post_remove_unapproved, post_switch_unapproved) = if yes {
-        (Vec::new(), Vec::new(), Vec::new())
-    } else {
+    let (
+        hook_plan,
+        pre_remove_unapproved,
+        post_remove_unapproved,
+        post_switch_unapproved,
+        invoking_project_bytes,
+    ) = if !verify {
         (
-            unapproved_for_hook(
+            ApprovedHookPlan::empty(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            None,
+        )
+    } else {
+        let project_config = repo.load_project_config()?;
+        let pessimistic_plan = build_pessimistic_plan(
+            &repo,
+            &check_items,
+            worktrees,
+            &current_root,
+            project_config.as_ref(),
+            &config,
+            project_id,
+        )?;
+        if yes {
+            // `approve(pid, true)` cannot return None and never prompts.
+            let hook_plan = pessimistic_plan
+                .approve(project_id, true)?
+                .unwrap_or_else(ApprovedHookPlan::empty);
+            (hook_plan, Vec::new(), Vec::new(), Vec::new(), None)
+        } else {
+            let approvals = Approvals::load().context("Failed to load approvals")?;
+            let pre_remove_unapproved = unapproved_for_hook(
                 &repo,
                 HookType::PreRemove,
                 project_config.as_ref(),
                 &config,
                 project_id,
                 &approvals,
-            ),
-            unapproved_for_hook(
+            );
+            let post_remove_unapproved = unapproved_for_hook(
                 &repo,
                 HookType::PostRemove,
                 project_config.as_ref(),
                 &config,
                 project_id,
                 &approvals,
-            ),
-            unapproved_for_hook(
+            );
+            let post_switch_unapproved = unapproved_for_hook(
                 &repo,
                 HookType::PostSwitch,
                 project_config.as_ref(),
                 &config,
                 project_id,
                 &approvals,
-            ),
-        )
+            );
+            // Drops project entries whose commands aren't all approved. The
+            // skip-for-approval check below ensures any candidate reaching
+            // `try_remove` already has its hooks fully approved.
+            let hook_plan = pessimistic_plan.approve_readonly(&approvals, project_id);
+            // The invoking worktree's project-config bytes — load once so the per-
+            // candidate "(different hooks on branch)" annotation in the skip hint
+            // can compare each candidate's resolved project config against this
+            // baseline. Byte-equal is approximate (whitespace differences flag too)
+            // but the result drives a hint, not behavior.
+            let invoking_project_bytes = repo
+                .project_config_path()
+                .ok()
+                .flatten()
+                .and_then(|p| std::fs::read(p).ok());
+            (
+                hook_plan,
+                pre_remove_unapproved,
+                post_remove_unapproved,
+                post_switch_unapproved,
+                invoking_project_bytes,
+            )
+        }
     };
-    let pessimistic_plan = build_pessimistic_plan(
-        &repo,
-        &check_items,
-        worktrees,
-        &current_root,
-        project_config.as_ref(),
-        &config,
-        project_id,
-    )?;
-    let hook_plan = if yes {
-        // `approve(pid, true)` cannot return None and never prompts.
-        pessimistic_plan
-            .approve(project_id, true)?
-            .unwrap_or_else(ApprovedHookPlan::empty)
-    } else {
-        // Drops project entries whose commands aren't all approved. The
-        // skip-for-approval check above ensures any candidate reaching
-        // `try_remove` already has its hooks fully approved.
-        pessimistic_plan.approve_readonly(&approvals, project_id)
-    };
-    // The invoking worktree's project-config bytes — load once so the per-
-    // candidate "(different hooks on branch)" annotation in the skip hint
-    // can compare each candidate's resolved project config against this
-    // baseline. Byte-equal is approximate (whitespace differences flag too)
-    // but the result drives a hint, not behavior.
-    let invoking_project_bytes = repo
-        .project_config_path()
-        .ok()
-        .flatten()
-        .and_then(|p| std::fs::read(p).ok());
     let mut skipped_approval: Vec<SkippedApproval> = Vec::new();
 
     let output_lock = RwLock::new(());
     let removal_ctx = RemovalContext {
         repo: &repo,
-        foreground,
+        foreground: removal.foreground,
+        reap: removal.reap,
         hook_plan: &hook_plan,
         output_lock: &output_lock,
     };
@@ -1247,6 +1271,8 @@ pub fn step_prune(
     // `removal_needs_write`). The current worktree is the one exception to
     // the fan-out: its removal cd's to the primary, so defer it until last.
     let scan_span = Span::new("prune-scan");
+    // The checks read the git config while the workers delete branches.
+    let config_cleanup = repo.defer_branch_config_cleanup();
     let (removed, deferred_current, mut first_err) = std::thread::scope(|s| {
         let (tx, rx) = chan::unbounded::<(usize, anyhow::Result<CheckOutcome>)>();
         // Pre-shadow with references so `move` on s.spawn moves only `tx`
@@ -1271,6 +1297,7 @@ pub fn step_prune(
                         integration_target_ref,
                         worktrees,
                         current_path_ref,
+                        deletion_mode,
                         min_age_duration,
                         ref_write_times_ref,
                         now_secs,
@@ -1308,7 +1335,7 @@ pub fn step_prune(
                                 |mut failure| {
                                     failure.error =
                                         failure.error.context(candidate.removal_context());
-                                    abort_removals(&failure.error, abort_ref);
+                                    abort_ref.store(true, Ordering::Relaxed);
                                     failure
                                 },
                             );
@@ -1341,7 +1368,7 @@ pub fn step_prune(
             let outcome = match outcome.context("checking branch integration") {
                 Ok(outcome) => outcome,
                 Err(error) => {
-                    abort_removals(&error, abort_ref);
+                    abort_ref.store(true, Ordering::Relaxed);
                     first_err.get_or_insert(error);
                     continue;
                 }
@@ -1444,6 +1471,7 @@ pub fn step_prune(
         }
         (removed, deferred_current, first_err)
     });
+    drop(config_cleanup);
     drop(scan_span);
 
     let mut removed = removed;

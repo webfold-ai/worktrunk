@@ -5,10 +5,11 @@ mod step;
 
 pub(crate) use config::{
     ApprovalsCommand, CacheAction, CiStatusAction, ConfigAliasCommand, ConfigCommand,
-    ConfigPluginsClaudeCommand, ConfigPluginsCodexCommand, ConfigPluginsCommand,
-    ConfigPluginsOmpCommand, ConfigPluginsOpencodeCommand, ConfigPluginsPiCommand,
-    ConfigShellCommand, DefaultBranchAction, GlobalFormatFlag, HintsAction, LogsAction,
-    MarkerAction, PreviousBranchAction, StateCommand, StateWrite, VarsAction,
+    ConfigPluginsAntigravityCommand, ConfigPluginsClaudeCommand, ConfigPluginsCodexCommand,
+    ConfigPluginsCommand, ConfigPluginsCopilotCommand, ConfigPluginsOmpCommand,
+    ConfigPluginsOpencodeCommand, ConfigPluginsPiCommand, ConfigShellCommand, DefaultBranchAction,
+    GlobalFormatFlag, HintsAction, LogsAction, MarkerAction, PreviousBranchAction, StateCommand,
+    StateWrite, VarsAction,
 };
 pub(crate) use hook::{HOOK_TYPE_NAMES, HookCommand, HookOptions, parse_hook_type};
 pub(crate) use list::ListSubcommand;
@@ -147,6 +148,21 @@ pub(crate) fn suggest_nested_subcommand(cmd: &Command, unknown: &str) -> Option<
 fn apply_help_template_recursive(mut cmd: Command, path: &str) -> Command {
     cmd = cmd.help_template(HELP_TEMPLATE).display_name(path);
 
+    // `wt config state` parents share their `--format` with every action. The
+    // writes refuse it (`guard_format_on_write`), so their help leaves it out.
+    // Clap copies a global argument only to subcommands without one of that id.
+    let global_format = cmd
+        .get_arguments()
+        .find(|arg| arg.get_id() == "format" && arg.is_global_set())
+        .cloned();
+    if let Some(format) = global_format {
+        for sub in cmd.get_subcommands_mut() {
+            if matches!(sub.get_name(), "set" | "clear") {
+                *sub = std::mem::take(sub).arg(format.clone().hide(true));
+            }
+        }
+    }
+
     for sub in cmd.get_subcommands_mut() {
         let sub_cmd = std::mem::take(sub);
         let sub_path = format!("{} {}", path, sub_cmd.get_name());
@@ -177,12 +193,13 @@ pub(crate) fn version_str() -> &'static str {
 
 /// Choose between the git-describe version and the cargo package version.
 ///
-/// Falls back to `cargo_version` when git describe is unavailable (`None`,
-/// from a non-git build) or idempotent (vergen's placeholder for a
-/// non-reproducible build).
+/// Falls back to `cargo_version` when git describe is absent (`None`, from a
+/// non-git build) or a vergen placeholder: `VERGEN_UNAVAILABLE` when a build
+/// with `VERGEN_IDEMPOTENT` has no git history, or `VERGEN_IDEMPOTENT_OUTPUT`
+/// from vergen before 10.1.
 fn resolve_version(git_version: Option<&str>, cargo_version: &str) -> String {
     match git_version {
-        Some(git_version) if !git_version.contains("IDEMPOTENT") => git_version.to_string(),
+        Some(git_version) if !git_version.starts_with("VERGEN_") => git_version.to_string(),
         _ => cargo_version.to_string(),
     }
 }
@@ -320,6 +337,52 @@ impl HookFlags {
         } else {
             self.verify
         }
+    }
+}
+
+/// How a worktree removal runs, shared by `wt remove` and `wt step prune`.
+///
+/// Each flag means the same thing for one removal as for a bulk one, so prune
+/// flattens exactly this set and stays flag-for-flag with `wt remove`. Flags
+/// that only make sense for named targets (`-D`, `--force`, positional
+/// branches) stay on `RemoveArgs`.
+#[derive(Args)]
+pub(crate) struct RemovalFlags {
+    /// Keep branch after removal
+    #[arg(long = "no-delete-branch", overrides_with = "delete_branch")]
+    pub(crate) no_delete_branch: bool,
+
+    /// Delete branch after removal (overrides config `[remove] delete-branch = false`)
+    #[arg(long = "delete-branch", overrides_with = "no_delete_branch")]
+    pub(crate) delete_branch: bool,
+
+    /// Run removal in foreground (block until complete)
+    #[arg(long)]
+    pub(crate) foreground: bool,
+
+    /// Kill processes started in the worktree \[experimental\]
+    ///
+    /// Before removal, terminate processes whose working directory is under
+    /// the worktree — dev servers, watchers, language servers. Processes
+    /// holding a controlling terminal (interactive shells, terminal editors)
+    /// are left alone. Unix only.
+    #[arg(long)]
+    pub(crate) reap: bool,
+
+    #[command(flatten)]
+    pub(crate) hooks: HookFlags,
+}
+
+impl RemovalFlags {
+    /// Whether removals delete the branch: `--[no-]delete-branch` when given,
+    /// otherwise `[remove] delete-branch` (default true).
+    pub(crate) fn delete_branch(
+        &self,
+        config: &worktrunk::config::UserConfig,
+        project: Option<&worktrunk::config::ProjectId>,
+    ) -> bool {
+        crate::commands::flag_pair(self.delete_branch, self.no_delete_branch)
+            .unwrap_or_else(|| config.remove(project).delete_branch())
     }
 }
 
@@ -477,6 +540,16 @@ pub(crate) struct ListArgs {
     #[arg(long)]
     pub(crate) full: bool,
 
+    /// Skip per-worktree status, diffs, and CI
+    ///
+    /// Leaves each worktree's branch, path, commit, and custom columns, and
+    /// skips the work behind status, diffs, divergence, the dev-server URL, and
+    /// the CI status and summaries that `[list] full` would add. That work
+    /// takes most of the listing's time in repos with many worktrees. JSON
+    /// omits the skipped fields, and schema 2 reports `collected.minimal`.
+    #[arg(long, conflicts_with = "full")]
+    pub(crate) minimal: bool,
+
     /// Show fast info immediately, update with slow info
     ///
     /// Displays local data (branches, paths, status) first, then updates
@@ -496,33 +569,12 @@ pub(crate) struct RemoveArgs {
     #[arg(add = crate::completion::local_branches_completer(), value_parser = crate::cli::non_empty_branch)]
     pub(crate) branches: Vec<String>,
 
-    /// Keep branch after removal
-    #[arg(long = "no-delete-branch", overrides_with = "delete_branch")]
-    pub(crate) no_delete_branch: bool,
-
-    /// Delete branch after removal (overrides config `[remove] delete-branch = false`)
-    #[arg(long = "delete-branch", overrides_with = "no_delete_branch")]
-    pub(crate) delete_branch: bool,
+    #[command(flatten)]
+    pub(crate) removal: RemovalFlags,
 
     /// Delete unmerged branches
     #[arg(short = 'D', long = "force-delete")]
     pub(crate) force_delete: bool,
-
-    /// Run removal in foreground (block until complete)
-    #[arg(long)]
-    pub(crate) foreground: bool,
-
-    /// Kill processes started in the worktree \[experimental\]
-    ///
-    /// Before removal, terminate processes whose working directory is under
-    /// the worktree — dev servers, watchers, language servers. Processes
-    /// holding a controlling terminal (interactive shells, terminal editors)
-    /// are left alone. Unix only.
-    #[arg(long)]
-    pub(crate) reap: bool,
-
-    #[command(flatten)]
-    pub(crate) hooks: HookFlags,
 
     /// Force worktree removal
     ///
@@ -796,11 +848,11 @@ To change which branch a worktree is on, use `git switch` inside that worktree.
         after_long_help = r#"Shows uncommitted changes, divergence from the default branch and remote, and optional CI status and LLM summaries.
 
 <!-- demo: wt-list.gif 1600x900 | Progressive rendering, then --full and --branches -->
-The table renders progressively: branch names, paths, and commit hashes appear immediately, then status, divergence, and other columns fill in as background git operations complete.
-
 ## Full mode
 
-`--full` adds the two columns that reach off-machine: [CI status](#ci-status) (forge pipeline pass/fail, over the network) and [LLM-generated summaries](#llm-summaries) of each branch's changes.
+`--full` adds the [CI status](#ci-status) column, fetched from the forge over the network, and [LLM-generated summaries](#llm-summaries) of each branch's changes.
+
+`--minimal` goes the other way, for a fast listing in repos with many worktrees: it shows only each worktree's branch, path, commit, and custom columns, skipping status, diffs, divergence, URLs, CI, and summaries.
 
 ## Examples
 
@@ -818,21 +870,7 @@ $ wt list
 ○ Showing 4 worktrees, 1 with changes, 2 ahead, hidden: Path  (↕ diverged from default)
 ```
 
-Include CI status and LLM summaries:
-
-<!-- wt list --full -->
-```console
-$ wt list --full
-  Branch       Status       @±        ^↕        ^…±     Summary                       Remote⇅  CI
-@ feature-api  +   ↕⇡     +54   -5   ↑4  ↓1  +234  -24  Refactor API to REST archit…   ⇡3      #412
-^ main             ^⇅                                                                  ⇡1  ⇣1  #
-+ fix-auth         ↕|                ↑2  ↓1   +25  -11  Harden auth with constant-t…     |     #408
-+ fix-typos        _|                                                                    |     #410
-
-○ Showing 4 worktrees, 1 with changes, 2 ahead, hidden: Path, Commit, Age, Message
-```
-
-Include branches that don't have worktrees:
+Include CI status, LLM summaries, and branches without worktrees:
 
 <!-- wt list --branches --full -->
 ```console
@@ -862,10 +900,10 @@ $ wt list --format=json
 | Status | Compact symbols (see below) |
 | @± | Uncommitted changes, including untracked files: +added -deleted lines |
 | ^↕ | Commits ahead/behind default branch |
-| ^…± | Line diffs since the merge-base (three-dot) with the default branch |
-| Summary | LLM-generated branch summary; requires `--full`, `summary = true`, and [`commit.generation`](/config/#commit) |
+| ^…± | Lines merging into the default branch would add and delete; the merge-base diff (three-dot) when the merge would conflict |
+| Summary | LLM-generated branch summary (see [LLM summaries](#llm-summaries)) |
 | Remote⇅ | Commits ahead/behind tracking branch |
-| CI | PR/MR number colored by pipeline status; `--full` only |
+| CI | PR/MR number colored by pipeline status; shown with `--full` |
 | Path | Worktree directory |
 | URL | Dev server URL from project config; dimmed if port is not listening |
 | *(custom)* | User-defined [custom columns](#custom-columns) from `[list.custom-columns]` user config [experimental] |
@@ -877,7 +915,7 @@ In the headers, `@` stands for the worktree's own `HEAD` and `^` for the default
 
 Counts too large for their column are shortened, rounded down, and drawn brighter: `C` is hundreds and `K` thousands (`↑3C` is 300–399 commits, `+2K` is 2,000–2,999 lines), and `∞` means 10,000 or more. Line counts stay exact up to 999; commit counts up to 99. `--format=json` carries the exact counts.
 
-The table sizes itself to the terminal. When the columns don't all fit, the least important go first — roughly right to left, since the order above runs from identity to nice-to-have — and the summary footer names them (`hidden: Commit, Age, Message`). A wider terminal brings them back. To pin a set rather than leave it to the width, name the columns in [`[list] columns`](/config/#list); `--format=json` carries every field at any width.
+The table sizes itself to the terminal. When the columns don't all fit, the least important go first — roughly right to left, since the order above runs from identity to nice-to-have — and the summary footer names them (`hidden: Commit, Age, Message`). A wider terminal brings them back. To pin a set rather than leave it to the width, name the columns in [`[list] columns`](/config/#list); a column named there shows even without `--full`. `--format=json` carries every field at any width.
 
 ### Gutter
 
@@ -891,27 +929,78 @@ The leftmost column marks each row by physical presence, from most present to le
 | `/` | Local branch without a worktree (`--branches`) |
 | `\|` | Remote branch, not present locally until fetched (`--remotes`) |
 
+### Status symbols
+
+The Status column packs five subcolumns, left to right. Working-tree flags combine (`+!?`); each other subcolumn shows only its highest-priority symbol, top row first, and is blank when nothing applies. [JSON output](#json-output) carries each as independent fields.
+
+When the terminal has room, the footer explains some of the visible symbols, different ones on each run.
+
+#### Working tree
+
+| Symbol | Meaning |
+|--------|---------|
+| `+` | Staged files |
+| `!` | Modified files (unstaged) |
+| `?` | Untracked files |
+
+#### Worktree
+
+| Symbol | Meaning |
+|--------|---------|
+| `✘` | Merge conflicts |
+| `↻` | Rebase, merge, cherry-pick, revert, or bisect in progress |
+| `⊟` | Prunable (worktree directory or its `.git` gone) |
+| `⊞` | Locked |
+| `⊘` | Detached HEAD |
+| `⚐` | Off the path its branch implies, or the branch is checked out in another worktree too |
+| `/` | Branch without a worktree |
+
+#### Default branch
+
+| Symbol | Meaning |
+|--------|---------|
+| `^` | Primary worktree |
+| `∅` | No common ancestor |
+| `_` | Same commit, clean — [safe to delete](/remove/#branch-cleanup), row dimmed |
+| `⊂` | Content [integrated](/remove/#branch-cleanup) via other history — safe to delete, row dimmed |
+| `✗` | Merging would conflict, counting tracked uncommitted changes |
+| `–` | Same commit, with uncommitted changes |
+| `↕` | Ahead and behind |
+| `↑` | Ahead |
+| `↓` | Behind |
+
+#### Remote
+
+| Symbol | Meaning |
+|--------|---------|
+| `\|` | In sync |
+| `⇡` | Ahead |
+| `⇣` | Behind |
+| `⇅` | Ahead and behind |
+
+The last subcolumn holds the branch's marker, set with [`wt config state marker set`](/config/#wt-config-state-marker), usually an emoji. While the table loads, `·` stands in for a value not yet collected, or one that timed out.
+
 ### CI status
 
-The CI column shows the branch's open PR/MR — `#3035` on GitHub, Gitea, and Azure DevOps, `!3035` on GitLab — colored by pipeline status, or a bare `#` when no number is available (e.g. branch workflows without a PR/MR). Green, blue, red, yellow, and gray show the pipeline state; magenta and cyan show the review state. [checks object](#checks-object) and [review states](#review-states) give the JSON form of each value:
+The CI column shows the branch's open PR/MR — `#3035` on GitHub, Gitea, and Azure DevOps, `!3035` on GitLab — colored by pipeline status, or a bare `#` when no number is available (e.g. branch workflows without a PR/MR). Green, blue, red, yellow, and gray show the pipeline state; magenta and cyan show the review state:
 
-| Indicator | Value | Meaning |
-|-----------|-------|---------|
-| `#` green | `"passed"` | All checks passed |
-| `#` blue | `"running"` | Checks in progress |
-| `#` red | `"failed"` | One or more checks failed |
-| `#` yellow | `"conflicts"` | Merge conflicts with the target branch |
-| `#` gray | `"no-ci"` | No PR/MR, or no checks configured |
-| `⚠` yellow | `"error"` | CI status could not be fetched (expired login, rate limit, network, etc.) |
-| `#` magenta | `"changes_requested"` | A reviewer requested changes |
-| `#` cyan | `"pending"` | A review is required (e.g. branch protection) but not yet given |
-| (blank) | `pr` and `checks` absent | Branch never pushed, forge CLI not logged in to the host, or no PR/MR and no branch workflow |
+| Indicator | Meaning |
+|-----------|---------|
+| `#` green | All checks passed |
+| `#` blue | Checks in progress |
+| `#` red | One or more checks failed |
+| `#` yellow | Merge conflicts with the target branch |
+| `#` gray | No PR/MR, or no checks configured |
+| `⚠` yellow | CI status could not be fetched (expired login, rate limit, network, etc.) |
+| `#` magenta | A reviewer requested changes |
+| `#` cyan | A review is required (e.g. branch protection) but not yet given |
+| (blank) | Branch never pushed, forge CLI not logged in to the host, or no PR/MR and no branch workflow |
 
-The two remaining review states have no indicator of their own: `"draft"` only dims the cell and `"approved"` leaves the color unchanged.
+A draft PR/MR only dims the cell, and an approved one leaves the color unchanged.
 
-Changes requested (magenta) outranks running checks, while a required review (cyan) only recolors an otherwise green or gray branch. GitLab reports only the `"pending"` and `"draft"` review states.
+Changes requested (magenta) outranks running checks, while a required review (cyan) only recolors an otherwise green or gray branch. GitLab reports only required reviews and drafts.
 
-CI cells are clickable links to the PR or pipeline page, and appear dimmed for a draft PR/MR (`"draft"`) or when unpushed local changes make the status stale (`checks.stale`). Results are cached for 30-60 seconds; use `wt config state cache` to view or clear.
+CI cells are clickable links to the PR or pipeline page, and appear dimmed for a draft PR/MR or when unpushed local changes make the status stale. Results are cached for 30-60 seconds; use `wt config state cache` to view or clear.
 
 ### LLM summaries
 
@@ -927,125 +1016,13 @@ Each `[list.custom-columns]` entry in user config adds a column. Its key sets th
 template = "{{ vars.ticket }}"
 ```
 
-The [custom columns config](/config/#custom-columns) covers templates, widths, and drop priority.
-
-## Status symbols
-
-The Status column packs several subcolumns, left to right, each mapping to a schema-2 field in `--format=json` (schema 1 spells several of them differently — see [Schema 1](#schema-1)). Working-tree flags are independent and co-occur — any combination shows at once. The other subcolumns are mutually exclusive: each shows a single symbol, the highest-priority state in top-to-bottom table order, and is blank when nothing applies.
-
-When space permits, the footer rotates through visible status explanations.
-
-### Working tree
-
-Independent flags from `git status`; several can show at once (e.g. `+!?`). Each maps to a boolean in the [changes object](#changes-object):
-
-| Symbol | worktree.changes | Meaning |
-|--------|------------------|---------|
-| `+` | `staged` | Staged files |
-| `!` | `modified` | Modified files (unstaged) |
-| `?` | `untracked` | Untracked files |
-
-`worktree.changes` also reports `renamed` and `deleted`, which have no dedicated symbol in the column.
-
-### Worktree
-
-An in-progress git operation, a worktree-location attribute, or a branch with no worktree. One symbol shows, highest priority first (`✘ > ↻ > ⊟ > ⊞ > ⊘ > ⚐ > /`):
-
-| Symbol | JSON | Meaning |
-|--------|------|---------|
-| `✘` | `worktree.changes.conflicted` | Merge conflicts |
-| `↻` | `worktree.operation` `"rebase"`, `"merge"`, `"cherry_pick"`, `"revert"`, `"bisect"` | A git operation is in progress; `git status` names it |
-| `⊟` | `worktree.prunable` | Prunable (worktree directory or its `.git` gone) |
-| `⊞` | `worktree.locked` | Locked worktree |
-| `⊘` | `worktree.detached` | Detached HEAD |
-| `⚐` | `worktree.duplicate_branch` | Branch checked out in more than one worktree |
-| `⚐` | `worktree.branch_mismatch` | Worktree isn't at the path its branch implies |
-| `/` | no `worktree` object | Branch without a worktree |
-
-### Default branch
-
-The single highest-priority state describing the branch's relation to the default branch; blank when none applies (a normal up-to-date branch). Each symbol is one `display.state` value:
-
-| Symbol | display.state | Meaning |
-|--------|---------------|---------|
-| `^` | `"is_main"` | The primary worktree (the repo's home worktree) |
-| `∅` | `"orphan"` | No common ancestor with the default branch |
-| `_` | `"empty"` | Same commit as the default branch, working tree clean — safe to remove; row dimmed |
-| `⊂` | `"integrated"` | Content [integrated](/remove/#branch-cleanup) into the default branch or merge target via different history; the matching check is in `default_branch.integration.reason`; row dimmed |
-| `✗` | `"would_conflict"` | Merging into the default branch would conflict (simulated with `git merge-tree`) and the branch isn't already integrated; with `--full`, the check includes tracked uncommitted changes |
-| `–` | `"same_commit"` | Same commit as the default branch, but with uncommitted changes |
-| `↕` | `"diverged"` | Both ahead of and behind the default branch |
-| `↑` | `"ahead"` | Has commits the default branch doesn't |
-| `↓` | `"behind"` | Missing commits the default branch has |
-
-Rows are dimmed when [safe to delete](/remove/#branch-cleanup) — `_` (`"empty"`) or `⊂` (`"integrated"`).
-
-### Remote
-
-Relation to the tracking branch, derived from the `upstream.ahead` / `upstream.behind` counts; blank when there is no upstream:
-
-| Symbol | upstream | Meaning |
-|--------|----------|---------|
-| `\|` | `ahead` 0, `behind` 0 | In sync with remote |
-| `⇡` | `ahead` > 0 | Ahead of remote |
-| `⇣` | `behind` > 0 | Behind remote |
-| `⇅` | `ahead` > 0, `behind` > 0 | Diverged from remote |
-
-### Marker
-
-The last subcolumn shows the branch's marker, set with
-[`wt config state marker set`](/config/#wt-config-state-marker) — usually an
-emoji saying what the branch is for. It reads back as the item's `marker`
-field.
-
-### Placeholder symbols
-
-These appear across all columns while the table is loading:
-
-| Symbol | Meaning |
-|--------|---------|
-| `·` | Data is loading, or collection timed out |
+`wt config --help` covers their templates, widths, and drop priority under [Custom columns](/config/#custom-columns).
 
 ---
 
 ## JSON output
 
-`--format=json` emits schema 2 by default: the envelope format below. Set
-`[list] json-schema = 1` to retain the original bare-array format.
-
-### Schema 2
-
-One envelope object. Items carry independent facts; rendered strings
-(including the collapsed Status value) live under `display`:
-
-```json
-{
-  "schema": 2,
-  "repo": {
-    "default_branch": "main",
-    "forge": {"url": "https://github.com/org/repo", "provider": "github",
-              "host": "github.com", "owner": "org", "name": "repo", "remote": "origin"}
-  },
-  "collected": {"ci": false, "summary": false},
-  "items": [
-    {
-      "branch": "feature",
-      "head": {"sha": "05a4a45d…", "short_sha": "05a4a45", "subject": "Add login page",
-               "committed_at": "2025-01-01T08:00:00Z"},
-      "worktree": {"path": "/home/user/repo.feature", "modified_at": "2025-01-01T09:30:00Z",
-                   "main": false, "current": true, "previous": false, "detached": false,
-                   "branch_mismatch": false, "duplicate_branch": false,
-                   "changes": {"staged": false, "modified": true, "untracked": false,
-                               "renamed": false, "deleted": false, "conflicted": false,
-                               "diff": {"added": 10, "deleted": 2}}},
-      "default_branch": {"ahead": 3, "behind": 1, "diff": {"added": 50, "deleted": 20},
-                         "orphan": false, "integration": null, "merge_conflicts": false},
-      "upstream": {"remote": "origin", "branch": "feature", "ahead": 0, "behind": 2},
-      "display": {"state": "diverged", "symbols": "!↕", "statusline": "feature …"}
-    }
-  ]
-}
-```
+`--format=json` emits one envelope object. Items carry independent facts; rendered strings (including the collapsed Status value) live under `display`.
 
 How "no value" reads:
 
@@ -1059,13 +1036,120 @@ How "no value" reads:
 jq treats absent and `null` identically in path expressions, so filters need
 no null checks; `has()` distinguishes the two when it matters.
 
+Examples:
+
+```console
+# Current worktree path (for scripts)
+$ wt list --format=json --minimal | jq -r '.items[] | select(.worktree.current) | .worktree.path'
+
+# Branches with uncommitted changes
+$ wt list --format=json | jq '.items[] | select(.worktree.changes.modified)'
+
+# Worktrees with merge conflicts
+$ wt list --format=json | jq '.items[] | select(.worktree.changes.conflicted)'
+
+# Branches ahead of main (needs merging)
+$ wt list --format=json | jq '.items[] | select(.default_branch.ahead > 0) | .branch'
+
+# Integrated branches (safe to remove)
+$ wt list --format=json | jq '.items[] | select(.display.state == "integrated" or .display.state == "empty") | .branch'
+
+# Branches without worktrees
+$ wt list --format=json --branches | jq '.items[] | select(.worktree == null) | .branch'
+
+# Worktrees ahead of upstream (needs pushing)
+$ wt list --format=json | jq '.items[] | select(.upstream.ahead > 0) | {branch, ahead: .upstream.ahead}'
+
+# Stale CI (local changes not reflected in CI)
+$ wt list --format=json --full | jq '.items[] | select(.checks.stale) | .branch'
+```
+
+An envelope, trimmed to one item:
+
+```json
+{
+  "schema": 2,
+  "repo": {
+    "default_branch": "main",
+    "forge": {
+      "url": "https://github.com/org/repo",
+      "provider": "github",
+      "host": "github.com",
+      "owner": "org",
+      "name": "repo",
+      "remote": "origin"
+    }
+  },
+  "collected": {
+    "ci": false,
+    "summary": false
+  },
+  "items": [
+    {
+      "branch": "feature",
+      "head": {
+        "sha": "05a4a45d…",
+        "short_sha": "05a4a45",
+        "subject": "Add login page",
+        "committed_at": "2025-01-01T08:00:00Z"
+      },
+      "worktree": {
+        "path": "/home/user/repo.feature",
+        "modified_at": "2025-01-01T09:30:00Z",
+        "main": false,
+        "current": true,
+        "previous": false,
+        "detached": false,
+        "branch_mismatch": false,
+        "duplicate_branch": false,
+        "changes": {
+          "staged": false,
+          "modified": true,
+          "untracked": false,
+          "renamed": false,
+          "deleted": false,
+          "conflicted": false,
+          "diff": {
+            "added": 10,
+            "deleted": 2
+          }
+        }
+      },
+      "default_branch": {
+        "ahead": 3,
+        "behind": 1,
+        "diff": {
+          "added": 50,
+          "deleted": 20
+        },
+        "orphan": false,
+        "merge_conflicts": false
+      },
+      "upstream": {
+        "remote": "origin",
+        "branch": "feature",
+        "ahead": 0,
+        "behind": 2
+      },
+      "display": {
+        "state": "diverged",
+        "symbols": "!↕⇣",
+        "statusline": "feature …"
+      }
+    }
+  ]
+}
+```
+
+A JSON Schema for the envelope is published at [worktrunk.dev/schema/list-v2.json](https://worktrunk.dev/schema/list-v2.json).
+
 Envelope fields:
 
 | Field | Type | Description |
 |-------|------|-------------|
 | `schema` | number | Format version; always `2` |
 | `repo` | object | `{default_branch, forge}` — the branch every `default_branch` object measures against (absent when detection failed), and forge metadata derived from the primary remote (absent when no remote URL parses; see [repo object](#repo-object)) |
-| `collected` | object | `{ci, summary}` — which gated fact families this run requested, so an absent `pr`/`checks`/`summary` reads as "not requested" rather than "none" |
+| `collected` | object | `{ci, summary}` — which gated fact families this run requested, so an absent `pr`/`checks`/`summary` reads as "not requested" rather than "none". Under `--minimal` it also carries `minimal: true`, and items omit `default_branch`, `upstream`, `pr`, `checks`, `dev_server`, `summary`, `marker`, and the worktree's `modified_at`, `operation`, and `changes` |
 | `items` | array | One object per row: a worktree, a local branch, or a remote-only branch |
 
 Item fields:
@@ -1136,7 +1220,7 @@ Independent facts; the table's priority-collapsed symbol is `display.state`.
 |-------|------|-------------|
 | `ahead` | number/null | Commits ahead of the default branch (null for orphans) |
 | `behind` | number/null | Commits behind the default branch (null for orphans) |
-| `diff` | object/null | Lines changed vs the default branch: `{added, deleted}` |
+| `diff` | object/null | Lines merging into the default branch would change, as in `^…±`: `{added, deleted}` |
 | `orphan` | boolean/null | No common ancestor with the default branch |
 | `integration` | object/null | `{reason}` — which check found the content [integrated](/remove/#branch-cleanup) (see [integration reasons](#integration-reasons)); absent when determined not-integrated, null when undetermined (a check timed out or was skipped) |
 | `merge_conflicts` | boolean/null | Merging into the default branch would conflict, simulated locally with `git merge-tree` |
@@ -1199,7 +1283,6 @@ Presentation only — every value here renders facts that appear elsewhere in th
 | `url` | string | Repository web URL |
 | `provider` | string | `"github"`, `"gitlab"`, `"gitea"`, `"azure-devops"`, or `"unknown"` |
 | `host` | string | Repository web host |
-| `api_host` | string | API host from `forge.hostname`, only on `repo.forge` when set |
 | `owner` | string | Owner, organization, or namespace path |
 | `name` | string | Repository name |
 | `project` | string | Azure DevOps project name; absent for other providers |
@@ -1207,7 +1290,19 @@ Presentation only — every value here renders facts that appear elsewhere in th
 
 ### state values
 
-The single highest-priority state describing the branch's relation to the default branch; absent when none applies (a normal up-to-date branch). Each value is one Default-branch symbol — see [Default branch](#default-branch) for the symbol and the full meaning of each value (`"is_main"`, `"orphan"`, `"empty"`, `"integrated"`, `"would_conflict"`, `"same_commit"`, `"diverged"`, `"ahead"`, `"behind"`).
+`display.state` is the Default branch symbol, as a string:
+
+| Value | Symbol |
+|-------|--------|
+| `"is_main"` | `^` |
+| `"orphan"` | `∅` |
+| `"empty"` | `_` |
+| `"integrated"` | `⊂` (which check matched is in `default_branch.integration.reason`) |
+| `"would_conflict"` | `✗` |
+| `"same_commit"` | `–` |
+| `"diverged"` | `↕` |
+| `"ahead"` | `↑` |
+| `"behind"` | `↓` |
 
 ### integration reasons
 
@@ -1226,68 +1321,7 @@ The single highest-priority state describing the branch's relation to the defaul
 
 `pr.review` is one of `"changes_requested"`, `"pending"`, `"draft"`, `"approved"`, absent when the forge reports no review signal. [CI status](#ci-status) shows how each renders. The vocabulary matches Claude Code's statusline `pr.review_state` field.
 
-```console
-# Current worktree path (for scripts)
-$ wt list --format=json | jq -r '.items[] | select(.worktree.current) | .worktree.path'
-
-# Branches with uncommitted changes
-$ wt list --format=json | jq '.items[] | select(.worktree.changes.modified)'
-
-# Worktrees with merge conflicts
-$ wt list --format=json | jq '.items[] | select(.worktree.changes.conflicted)'
-
-# Branches ahead of main (needs merging)
-$ wt list --format=json | jq '.items[] | select(.default_branch.ahead > 0) | .branch'
-
-# Integrated branches (safe to remove)
-$ wt list --format=json | jq '.items[] | select(.display.state == "integrated" or .display.state == "empty") | .branch'
-
-# Branches without worktrees
-$ wt list --format=json --branches | jq '.items[] | select(.worktree == null) | .branch'
-
-# Worktrees ahead of upstream (needs pushing)
-$ wt list --format=json | jq '.items[] | select(.upstream.ahead > 0) | {branch, ahead: .upstream.ahead}'
-
-# Stale CI (local changes not reflected in CI)
-$ wt list --format=json --full | jq '.items[] | select(.checks.stale) | .branch'
-```
-
-A JSON Schema for the envelope is published at
-[worktrunk.dev/schema/list-v2.json](https://worktrunk.dev/schema/list-v2.json).
-
-### Schema 1
-
-The original bare-array format — one object per row, no envelope — selected by
-`[list] json-schema = 1`. Its fields all have a schema-2 home:
-
-| Schema 1 | Schema 2 |
-|----------|----------|
-| `branch` | `branch` |
-| `path` | `worktree.path` |
-| `kind` | the row's shape — a `worktree` object means `"worktree"`, no `worktree` object means `"branch"` |
-| `commit.sha`, `.short_sha`, `.message` | `head.sha`, `.short_sha`, `.subject` |
-| `commit.timestamp` (Unix) | `head.committed_at` (RFC 3339 UTC) |
-| `working_tree.staged`, `.modified`, `.untracked`, `.renamed`, `.deleted`, `.diff` | `worktree.changes.*` |
-| `operation_state` `"conflicts"` | `worktree.changes.conflicted` |
-| `operation_state` `"rebase"`, `"merge"`, … | `worktree.operation` |
-| `main_state` | `display.state` |
-| `integration_reason` | `default_branch.integration.reason` (snake_case, and it reports `"same_commit"` rather than folding it into `main_state`) |
-| `main.ahead`, `.behind`, `.diff` | `default_branch.ahead`, `.behind`, `.diff` |
-| `remote.name`, `.branch`, `.ahead`, `.behind` | `upstream.remote`, `.branch`, `.ahead`, `.behind` |
-| `worktree.state` | `worktree.locked`, `.prunable`, `.duplicate_branch`, `.branch_mismatch` — independent, so they co-occur |
-| `worktree.reason` | `worktree.locked.reason`, `worktree.prunable.reason` |
-| `worktree.detached` | `worktree.detached` |
-| `is_main`, `is_current`, `is_previous` | `worktree.main`, `.current`, `.previous` |
-| `ci.status` | `checks.status`, plus the shapes described under [checks object](#checks-object) |
-| `ci.source`, `ci.stale` | `checks.source`, `checks.stale` |
-| `ci.number`, `ci.url`, `ci.review_state` | `pr.number`, `pr.url`, `pr.review` |
-| `ci.repo`, `ci.repo_url` | `pr.repo`, `pr.repo.url` |
-| `repo`, `repo_url` | the envelope's `repo.forge`, `repo.forge.url` |
-| `url`, `url_active` | `dev_server.url`, `dev_server.listening` |
-| `summary`, `vars`, `marker` | `summary`, `vars`, `marker` |
-| `statusline`, `symbols`, `columns` | `display.statusline`, `display.symbols`, `display.columns` |
-
-The envelope's `repo.default_branch` and `collected` have no schema-1 equivalent, and schema 2 separates "nothing to report" from "not determined" — see [How "no value" reads](#schema-2).
+`[list] json-schema = 1` selects the retired schema-1 format, a bare array of rows; https://github.com/max-sixty/worktrunk/blob/v0.83.0/docs/src/content/docs/list.md#schema-1 maps its fields to schema 2.
 
 Missing a field that would be generally useful? Open an issue at https://github.com/max-sixty/worktrunk.
 
@@ -1404,7 +1438,7 @@ $ wt remove --reap feature
 
 To avoid killing work the user did not mean to kill, two guards keep `--reap` conservative:
 
-- **Interactive processes are spared.** A process holding a controlling terminal — an interactive shell, or a terminal editor such as `vim` with unsaved buffers — is never reaped. Only detached processes remain candidates.
+- **Interactive processes are spared.** A process holding a controlling terminal — an interactive shell, or a terminal editor such as `vim` with unsaved buffers — is never reaped, and neither is a process it descends from, such as the tmux server it runs in. The processes `wt` itself descends from are spared too. Only detached processes remain candidates.
 - **Discovery is by working directory only.** A process that started in the worktree and later changed directory, or a daemon that reparented to `init`, no longer reports a directory under the worktree and is not found. To reliably reap those, launch them with [`wt step tether`](/step/#wt-step-tether), which kills the whole process group when the worktree is removed.
 
 Unix only; on Windows `--reap` is rejected.
@@ -1516,13 +1550,13 @@ $ wt merge --no-commit --no-rebase
 
 `wt merge` runs these steps:
 
-1. **Commit** — Pre-commit hooks run, then uncommitted changes are committed. Post-commit hooks run in the background. This step is skipped when squashing (the default) — changes are staged during the squash step instead. With `--no-squash`, this is the only commit step.
-2. **Squash** — Combines all commits since target into one (like GitHub's "Squash and merge"). Pre-commit hooks see the staged changes, and their edits are staged into the squash commit; post-commit hooks run in the background after committing. Use `--stage` to control what gets staged: `all` (default), `tracked`, or `none`. Working-tree changes swept into the squash are backed up first to `refs/wt-backup/<branch>`; see [`wt step squash`](/step/#wt-step-squash) for recovery. With `--no-squash`, individual commits are preserved.
+1. **Commit** — Pre-commit hooks run, then uncommitted changes are committed. Post-commit hooks run in the background if the worktree is kept (see Cleanup). This step is skipped when squashing (the default) — changes are staged during the squash step instead. With `--no-squash`, this is the only commit step.
+2. **Squash** — Combines all commits since target into one (like GitHub's "Squash and merge"). Pre-commit hooks see the staged changes, and their edits are staged into the squash commit; post-commit hooks run in the background after committing if the worktree is kept. Use `--stage` to control what gets staged: `all` (default), `tracked`, or `none`. Working-tree changes swept into the squash are backed up first to `refs/wt-backup/<branch>`; see [`wt step squash`](/step/#wt-step-squash) for recovery. With `--no-squash`, individual commits are preserved.
 3. **Rebase** — Rebases onto target, skipping when nothing needs replaying ([`wt step rebase`](/step/#wt-step-rebase) gives the conditions). A conflict stops the merge with the rebase left open in the worktree, to resolve or abort. With `--no-rebase`, the graph produced by earlier commit/squash steps is preserved and the target must be able to fast-forward to its tip.
 4. **Pre-merge hooks** — Hooks run after rebase, before merge. Failures abort. See [`wt hook`](/hook/).
 5. **Merge** — Fast-forward merge to the target branch ([`wt step push`](/step/#wt-step-push)). With `--no-ff`, a merge commit is created instead — semi-linear history after the default rebase, while explicit `--no-rebase` preserves the graph produced by earlier steps before adding the merge commit. Non-fast-forward merges are rejected.
 6. **Pre-remove hooks** — Hooks run before removing worktree. Failures abort.
-7. **Cleanup** — Removes the worktree and branch. Use `--no-remove` to keep the worktree. When already on the target branch, on the default branch, in the primary worktree, locked, or containing another registered worktree, the worktree is preserved.
+7. **Cleanup** — Removes the worktree and branch. Use `--no-remove` to keep the worktree. When already on the target branch, on the default branch, in the primary worktree, or locked, the worktree is preserved. Removing the worktree skips its post-commit hooks, which would run in it; use pre-remove hooks for work that needs the worktree.
 8. **Post-remove + post-merge hooks** — Run in background after cleanup.
 
 Use `--no-commit` to skip committing uncommitted changes and squashing; rebase still runs by default and can rewrite commits unless `--no-rebase` is passed. Combining both flags preserves the exact source graph and requires the target to be its ancestor. Useful after preparing commits manually with `wt step commit`. Requires a clean working tree.
@@ -1660,7 +1694,7 @@ The most common creation hook is `post-start` — it runs background tasks (dev 
 | `pre-remove` | Cleanup before worktree deletion: saving test artifacts, backing up state. Runs in the worktree being removed |
 | `post-remove` | Stopping dev servers, removing containers, notifying external systems. Template variables reference the removed worktree |
 
-During `wt merge`, the blocking hooks run in this order: pre-commit → pre-merge → pre-remove. The `post-*` hooks start together once the merge finishes. See [`wt merge`](/merge/#pipeline) for the complete pipeline.
+During `wt merge`, the blocking hooks run in this order: pre-commit → pre-merge → pre-remove. The `post-*` hooks start together once the merge finishes, except `post-commit`, which is skipped when the merge removes the worktree it would run in. See [`wt merge`](/merge/#pipeline) for the complete pipeline.
 
 # Security
 
@@ -1683,7 +1717,7 @@ Project commands require approval on first run:
 - If a command changes, new approval is required
 - Declining skips every hook for that operation — user hooks and already-approved project commands included — and continues without them; saved approvals are unaffected
 - Use `--yes` to bypass prompts — useful for CI and automation
-- Use `--no-hooks` to skip hooks — accepted by the commands that run them (`wt switch`, `wt merge`, `wt remove`, `wt step commit`, `wt step squash`), not by `wt hook`
+- Use `--no-hooks` to skip hooks — accepted by the commands that run them (`wt switch`, `wt merge`, `wt remove`, `wt step commit`, `wt step squash`, `wt step prune`), not by `wt hook`
 
 Manage approvals with `wt config approvals add` and `wt config approvals clear`.
 
@@ -1790,7 +1824,7 @@ All hooks share the same perspective — `{{ branch | hash_port }}` produces the
 `cwd` is the worktree root where the hook command runs. It equals `worktree_path` except in three cases:
 
 - `pre-switch`: hook runs in the source worktree; `worktree_path` is the destination, or the source when the switch creates a new worktree (use `pre-start` to work in the new worktree)
-- `post-remove`: the active worktree is gone, so the hook runs in the primary worktree
+- `post-remove`: the active worktree is gone, so the hook runs in the primary worktree (during `wt merge`, the target branch's worktree if it has one)
 - `post-merge`: the hook runs in the target branch's worktree (the primary worktree if the target has none)
 
 Undefined variables error — use conditionals or defaults for optional behavior:
@@ -1916,7 +1950,7 @@ wt switch "$(wt step eval "{{ expected_worktree_path_of_branch('feature') }}")"
 
 ## Interactive hooks
 
-A hook command inherits wt's stdin, so it can prompt, when it runs in the foreground with no other command alongside it. Commands that run concurrently, such as the keys of a multi-key table, get empty stdin, as do `post-*` hooks running in the background and the hooks `wt step prune` runs for several worktrees at once. This `pre-start` hook asks before trusting the worktree:
+A hook command inherits wt's stdin, so it can prompt, when it runs in the foreground on its own. These get empty stdin instead: the keys of a multi-key table, every command of a `wt hook <type> --foreground` run that selects both the user's and the project's `post-*` hooks, `post-*` hooks running in the background, and the hooks `wt step prune` runs for several worktrees at once. This `pre-start` hook asks before trusting the worktree:
 
 ```toml
 # .config/wt.toml
@@ -1950,7 +1984,7 @@ $ wt hook pre-start --branch=feature/test    # Override a template variable
 $ wt hook pre-merge -- --extra args     # Forward tokens into {{ args }}
 ```
 
-The `user:` and `project:` prefixes filter by source. Use `user:` or `project:` alone to run all hooks from that source, or `user:name` / `project:name` to run a specific hook.
+The `user:` and `project:` prefixes filter by source. Use `user:` or `project:` alone to run all hooks from that source, or `user:name` / `project:name` to run a specific hook. A name that matches no configured hook is an error, and nothing runs, even if other filters match; a bare `user:` or `project:` with no hooks only warns, so use it for hooks that may be absent.
 
 <!-- wt hook pre-merge (docs-example) -->
 ```console
@@ -2137,6 +2171,22 @@ worktree-path = "{{ repo_path }}/../{{ branch | sanitize }}"
 
 `~` expands to the home directory. Relative paths resolve from `repo_path`.
 
+## Private project config
+
+`project-config` names a [project config](/config/#project-configuration) file kept outside the repository, for settings you don't commit there. It takes the template variables above except `{{ branch }}`, so one line covers every repository, and all worktrees of a repository read the same file. Unset by default.
+
+```toml
+project-config = "~/private/wt/{{ owner }}/{{ remote_repo }}.toml"
+```
+
+When the file exists, it replaces the repository's `.config/wt.toml`; the two are not merged. Otherwise `.config/wt.toml` applies. A repository without a remote has no `{{ owner }}` or `{{ remote_repo }}`, so a template using them names no file there unless it supplies a default, as in `{{ owner | default('local') }}`. Its hooks need approval like any project hooks.
+
+To keep the file inside each clone, where git doesn't track it:
+
+```toml
+project-config = "{{ repo_path }}/.git/wt.toml"
+```
+
 ## LLM commit messages
 
 Generate commit messages automatically during merge. Requires an external CLI tool.
@@ -2195,7 +2245,7 @@ timeout-ms = 0     # Wall-clock budget for the entire collect phase; 0 disables
 ```
 
 `columns` selects and orders the columns the `wt list` table and the `wt switch`
-picker render; `--format json` ignores it and always emits every field. Omit it
+picker render; `--format json` ignores it. Omit it
 for the default set. It is meant to drive a per-invocation
 [alias](/extending/#aliases) (`wt --config-set 'list.columns=[…]' list`),
 giving a named view without disturbing the default `wt list`. A static setting
@@ -2208,7 +2258,7 @@ Valid built-in names:
 - `status` — Git status symbols, plus any user-defined status
 - `working-diff` — Uncommitted line changes against `HEAD`, including untracked files (header `@±`)
 - `ahead-behind` — Commits ahead of and behind the default branch (header `^↕`)
-- `branch-diff` — Line changes against the default branch (header `^…±`)
+- `branch-diff` — Lines merging into the default branch would add and delete (header `^…±`)
 - `summary` — An LLM-generated summary of the branch
 - `upstream` — Commits ahead of and behind the upstream tracking branch (header `Remote⇅`)
 - `ci` — CI status of the head commit
@@ -2256,7 +2306,7 @@ All standard filters work (`sanitize`, `hash_port`, `codename`, …). A row
 where the template renders empty (e.g. a branch without the key) shows an
 empty cell; a column that is empty for every row is dropped from the table.
 `wt list --format json` includes the rendered values under
-`items[].display.columns` in schema 2, or under `columns` in schema 1.
+`items[].display.columns`.
 
 A `Jira` column reading a key kept in git config, and a `Summary` column
 showing just the first line of the git-native branch description:
@@ -2294,7 +2344,7 @@ ff = true          # Fast-forward merge (--no-ff to create a merge commit instea
 
 ### Remove
 
-Persistent flag values for `wt remove`. Override on command line as needed.
+Persistent flag values for `wt remove` and `wt step prune`. Override on command line as needed.
 
 ```toml
 [remove]
@@ -2316,10 +2366,12 @@ preview = true                   # Show the preview panel on open (Alt-p toggles
 
 ```toml
 [step.copy-ignored]
-exclude = []   # Additional excludes (e.g., [".cache/", ".turbo/"])
+include = [".env", "target/"]   # Used in place of .worktreeinclude; unset by default
+exclude = []           # Additional excludes (e.g., [".cache/", ".turbo/"])
+reflink-only = false   # Skip copying when copy-on-write reflinks are not supported
 ```
 
-Built-in excludes (VCS metadata and tool-state directories) always apply; [the `wt step copy-ignored` docs](/step/#wt-step-copy-ignored) list them. User config and project config exclusions are combined.
+Built-in excludes (VCS metadata and tool-state directories) always apply; [the `wt step copy-ignored` docs](/step/#wt-step-copy-ignored) list them. User config and project config exclusions are combined; for `include` and `reflink-only`, user config overrides project config.
 
 ### User aliases
 
@@ -2339,7 +2391,7 @@ User config can include a `[projects]` table for project-specific settings — w
 
 Entries are keyed by project identifier — `<host>/<owner>/<repo>` derived from the primary remote URL (no `.git` suffix; an explicit port other than SSH's default 22 stays with the host, as in `gitlab.example.com:2222/team/project`), or the canonical repo path when there is no remote. Run `wt config show` inside the repo to see the identifier for the current project; it appears in the `PROJECT CONFIG` section as `Identifier: …`.
 
-Scalar values (like `worktree-path`) replace the global value; everything else (hooks, aliases, etc.) appends, global first. See [how the layers rank](/config/#precedence).
+Each setting here replaces the global one, lists included; hooks, aliases, and `step.copy-ignored.exclude` append instead, global first. See [how the layers rank](/config/#precedence).
 
 ```toml
 [projects."github.com/user/repo"]
@@ -2370,17 +2422,16 @@ Every matching entry applies, least- to most-specific, following the rule above:
 
 Entries in `approvals.toml` match the same way, so a hand-written pattern entry approves its commands for every repository it covers.
 
-#### Forge platform and hostname
+#### Forge platform per host
 
 `forge` names the forge for the matched repositories — the user-level counterpart of the project config's [forge platform](/config/#forge-platform) block, for a self-hosted host whose name carries no `github`, `gitlab`, or `gitea` for detection to read.
 
 ```toml
 [projects."git.company.example/*"]
-forge.platform = "gitlab"                    # or "github", "gitea" (experimental), "azure-devops" (experimental)
-forge.hostname = "api.git.company.example"   # API host, when the remote's own host isn't it
+forge.platform = "gitlab"  # or "github", "gitea" (experimental), "azure-devops" (experimental)
 ```
 
-A repository's own `[forge]` block still wins over any entry here, field by field.
+A repository's own `[forge]` block still wins over any entry here.
 
 Hooks support all three [hook forms](/hook/#hook-forms). A table runs multiple commands concurrently; an array-of-tables pipeline runs steps in sequence:
 
@@ -2538,6 +2589,8 @@ Project configuration lets teams share repository-specific settings — hooks, d
 
 To create a starter file with commented-out examples, run `wt config create --project`.
 
+To keep a repository's project config out of the repository, point [`project-config`](/config/#private-project-config) in user config at a file of your own.
+
 ## Project hooks
 
 Project hooks apply to this repository only. See [`wt hook`](/hook/) for hook types, execution order, and examples.
@@ -2564,10 +2617,11 @@ The forge is read from the remote's hostname: any host carrying `github`, `gitla
 ```toml
 [forge]
 platform = "github"  # or "gitlab", "gitea" (experimental), "azure-devops" (experimental)
-hostname = "github.example.com"  # Example: API host (GHE / self-hosted GitLab)
 ```
 
-When many repositories share one self-hosted host, name it once in user config with a [pattern-keyed `[projects]` entry](/config/#user-project-specific-settings) instead of repeating this block in each repo. A repository's own `[forge]` still wins, field by field.
+`gh` and `glab` find the forge host from the remote URL, following an SSH host alias to its `HostName` in `~/.ssh/config`. CI status for a GitHub branch without a PR is the exception: it reaches a GitHub Enterprise host only when the remote URL names that host and `gh` is logged in there.
+
+When many repositories share one self-hosted host, name it once in user config with a [pattern-keyed `[projects]` entry](/config/#user-project-specific-settings) instead of repeating this block in each repo. A repository's own `[forge]` still wins.
 
 ## Commit-message append
 
@@ -2585,14 +2639,16 @@ The first time the fragment is used (and whenever it changes), `wt` prompts the 
 
 ## Copy-ignored excludes
 
-Additional excludes for `wt step copy-ignored`:
+Include patterns, additional excludes, and copy-on-write settings for `wt step copy-ignored`:
 
 ```toml
 [step.copy-ignored]
+include = [".env", "node_modules/", "target/"]   # Used in place of .worktreeinclude
 exclude = [".cache/", ".turbo/"]
+reflink-only = false   # Skip copying when copy-on-write reflinks are not supported
 ```
 
-Built-in excludes (VCS metadata and tool-state directories) always apply; [the `wt step copy-ignored` docs](/step/#wt-step-copy-ignored) list them. User config and project config exclusions are combined.
+Built-in excludes (VCS metadata and tool-state directories) always apply; [the `wt step copy-ignored` docs](/step/#wt-step-copy-ignored) list them. User config and project config exclusions are combined; for `include` and `reflink-only`, user config overrides project config.
 
 ## Project aliases
 
@@ -2632,6 +2688,13 @@ For nested config sections, use double underscores to separate levels:
 | `worktree-path` | `WORKTRUNK_WORKTREE_PATH` |
 | `commit.generation.command` | `WORKTRUNK_COMMIT__GENERATION__COMMAND` |
 | `commit.stage` | `WORKTRUNK_COMMIT__STAGE` |
+| `list.columns` | `WORKTRUNK_LIST__COLUMNS` |
+
+Settings that take only a list are written as a TOML array:
+
+```console
+$ WORKTRUNK_LIST__COLUMNS='["branch", "ci"]' wt list
+```
 
 ### Example: CI/testing override
 
@@ -2650,7 +2713,7 @@ $ WORKTRUNK_COMMIT__GENERATION__COMMAND="echo 'test: automated commit'" wt merge
 | `WORKTRUNK_SYSTEM_CONFIG_PATH` | Override system config file location |
 | `WORKTRUNK_PROJECT_CONFIG_PATH` | Override project config file location (defaults to `.config/wt.toml`); relative paths resolve from the worktree root |
 | `WORKTRUNK_MAX_CONCURRENT_COMMANDS` | Max parallel git commands (default: 32). Lower if hitting file descriptor limits. |
-| `WORKTRUNK_VERBOSE` | Verbosity level (`0`/`1`/`2`), like `-v`/`-vv` but applied everywhere — including shell completion, which no flag can reach |
+| `WORKTRUNK_VERBOSE` | Verbosity level (`0`/`1`/`2`), like `-v`/`-vv` but applied to every command, including shell completion, which no flag can reach; background hooks don't inherit it |
 | `RUST_LOG` | Logging directive (e.g. `worktrunk=debug`); overrides the verbosity baseline for what reaches stderr |
 | `NO_COLOR` | Disable colored output ([standard](https://no-color.org/)) |
 | `CLICOLOR_FORCE` | Force colored output even when not a TTY |
@@ -2751,6 +2814,16 @@ mod tests {
         // vergen emits an IDEMPOTENT placeholder for non-reproducible builds.
         assert_eq!(
             resolve_version(Some("VERGEN_IDEMPOTENT_OUTPUT"), "0.8.5"),
+            "0.8.5"
+        );
+    }
+
+    #[test]
+    fn resolve_version_falls_back_when_git_describe_unavailable() {
+        // vergen 10.1+ emits this placeholder when a `VERGEN_IDEMPOTENT` build
+        // has no git history (e.g. nixpkgs building from a source tarball).
+        assert_eq!(
+            resolve_version(Some("VERGEN_UNAVAILABLE"), "0.8.5"),
             "0.8.5"
         );
     }

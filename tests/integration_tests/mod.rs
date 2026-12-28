@@ -4,6 +4,7 @@
 //
 // Windows path differences are handled by snapshot filters in setup_snapshot_settings().
 
+pub mod antigravity_hook;
 pub mod approval_pty;
 
 pub mod approval_save;
@@ -20,6 +21,7 @@ pub mod config_show_theme;
 pub mod config_state;
 pub mod config_update_pty;
 pub mod configure_shell;
+pub mod copilot_hook;
 pub mod custom;
 pub mod default_branch;
 pub mod diagnostic;
@@ -40,7 +42,7 @@ pub mod list_layout;
 pub mod list_progressive;
 pub mod merge;
 pub mod merge_source;
-pub mod nushell_default_config_dir;
+pub mod merge_tree_probe;
 pub mod output_system_guard;
 pub mod packaged_assets;
 pub mod post_start_commands;

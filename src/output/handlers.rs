@@ -12,7 +12,7 @@ use worktrunk::shell_exec::{Cmd, shell_cwd};
 use worktrunk::styling::{eprint, format_bash_with_gutter, stderr};
 
 use crate::commands::command_executor::CommandContext;
-use crate::commands::command_executor::{FailureStrategy, ForegroundStdin};
+use crate::commands::command_executor::ForegroundStdin;
 use crate::commands::hook_plan::{ApprovedHookPlan, execute_planned_hook, register_planned};
 use crate::commands::hooks::HookAnnouncer;
 use crate::commands::process::{
@@ -30,7 +30,7 @@ use worktrunk::git::IntegrationReason;
 use worktrunk::git::Repository;
 use worktrunk::git::{
     BranchDeletionMode, BranchDeletionOutcome, BranchDeletionResult, RemoveOptions,
-    delete_branch_if_safe, execute_branch_deletion, path_dir_name, remove_worktree_with_cleanup,
+    delete_branch_if_safe, execute_branch_deletion, remove_worktree_with_cleanup,
     stage_worktree_removal,
 };
 use worktrunk::path::{canonicalize_with_parents, format_path_for_display};
@@ -160,6 +160,7 @@ fn spawn_background_removal(
     main_path: &Path,
     removal: &BackgroundRemoval<'_>,
     log_label: &str,
+    removed_commit: Option<&str>,
     fallback_mode: BackgroundFallbackMode,
 ) -> CommandResult<BranchFate> {
     let spawn = |remove_command: &[OsString], operation: InternalOp| {
@@ -168,6 +169,7 @@ fn spawn_background_removal(
             main_path,
             remove_command,
             log_label,
+            removed_commit,
             &HookLog::Internal(operation),
         )
         .map(|_| ())
@@ -179,7 +181,7 @@ fn spawn_background_removal(
     match outcome.plan {
         BackgroundRemovalPlan::Staged(cleanup) => {
             // Cleanup was scheduled before branch deletion could wait. Preserve
-            // the deletion error (including its interrupt signal) if both fail.
+            // the deletion error if both fail.
             branch_fate.and_then(|fate| {
                 cleanup
                     .map(|_| fate)
@@ -188,6 +190,20 @@ fn spawn_background_removal(
         }
         BackgroundRemovalPlan::Deferred(command) => {
             spawn(&command, InternalOp::Remove)?;
+            // The foreground already declined the branch. Warn only after
+            // spawning the removal, since the warning says the worktree was removed.
+            if let (Some(branch), Ok(BranchFate::Retained(RetainedReason::Unmerged))) =
+                (removal.branch_name, &branch_fate)
+            {
+                warn_if_branch_retained(
+                    branch,
+                    &Ok(BranchDeletionResult {
+                        outcome: BranchDeletionOutcome::NotDeleted,
+                        integration_target: removal.target_branch.unwrap_or("HEAD").to_string(),
+                    }),
+                    removal.planner_expected_retention,
+                );
+            }
             branch_fate
         }
         BackgroundRemovalPlan::CompletedSynchronously => branch_fate,
@@ -318,17 +334,8 @@ fn execute_instant_removal_or_fallback(
                 deletion_mode.is_force(),
             ) {
                 Ok(Some(tail)) => (Some(tail), Ok(BranchFate::Deferred)),
-                Ok(None) => {
-                    warn_if_branch_retained(
-                        branch,
-                        &Ok(BranchDeletionResult {
-                            outcome: BranchDeletionOutcome::NotDeleted,
-                            integration_target: target_branch.unwrap_or("HEAD").to_string(),
-                        }),
-                        planner_expected_retention,
-                    );
-                    (None, Ok(BranchFate::Retained(RetainedReason::Unmerged)))
-                }
+                // The caller warns once it has scheduled the removal.
+                Ok(None) => (None, Ok(BranchFate::Retained(RetainedReason::Unmerged))),
                 // Removal is independent of branch deletion. Preserve the
                 // branch error after arranging removal, as on the fast path.
                 Err(error) => (None, Err(error)),
@@ -490,8 +497,9 @@ fn build_branch_delete_tail(
 }
 
 /// Complete detached deletion without expanding the foreground's candidate.
-/// A moved tip is retained before rechecking integration and checkout ownership.
-/// Force still uses Git's checkout-protected branch deletion.
+/// A branch another process already deleted needs nothing more. A moved tip is
+/// retained before rechecking integration and checkout ownership. Force still
+/// uses Git's checkout-protected branch deletion.
 pub(crate) fn delete_branch_from_detached_fallback(
     branch: &str,
     target: &str,
@@ -500,12 +508,10 @@ pub(crate) fn delete_branch_from_detached_fallback(
 ) -> anyhow::Result<()> {
     let repo = Repository::current()?;
     let snapshot = repo.capture_refs()?;
-    let result = if expected_tip.is_some_and(|tip| {
-        snapshot
-            .local_branch(branch)
-            .map(|branch| branch.commit_sha.as_str())
-            != Some(tip)
-    }) {
+    let Some(local) = snapshot.local_branch(branch) else {
+        return Ok(());
+    };
+    let result = if expected_tip.is_some_and(|tip| local.commit_sha != tip) {
         BranchDeletionResult {
             outcome: BranchDeletionOutcome::RetainedRaced,
             integration_target: target.to_string(),
@@ -566,6 +572,9 @@ struct SwitchOutputContext {
     path: PathBuf,
     path_display: String,
     branch: String,
+    /// What `wt switch` takes to reach this worktree: its branch, or its path
+    /// when detached.
+    switch_arg: String,
     shell_warning_reason: Option<String>,
     user_wont_be_in_worktree: bool,
     is_git_subcommand: bool,
@@ -575,13 +584,17 @@ fn build_switch_output_context(
     result: &SwitchResult,
     branch_info: &SwitchBranchInfo,
     change_dir: bool,
-) -> anyhow::Result<SwitchOutputContext> {
+) -> SwitchOutputContext {
     let path = super::to_logical_path(result.path());
     let path_display = format_path_for_display(&path);
     let branch = branch_info
         .branch
         .clone()
         .unwrap_or_else(|| "detached worktree".to_string());
+    let switch_arg = branch_info
+        .branch
+        .clone()
+        .unwrap_or_else(|| path_display.clone());
 
     let is_git_subcommand = crate::is_git_subcommand();
     let is_shell_integration_active = super::is_shell_integration_active();
@@ -590,29 +603,29 @@ fn build_switch_output_context(
     } else if is_git_subcommand {
         Some("ran git wt; running through git prevents cd".to_string())
     } else {
-        Some(compute_shell_warning_reason()?)
+        Some(compute_shell_warning_reason())
     };
     let user_wont_be_in_worktree = !change_dir || shell_warning_reason.is_some();
 
-    Ok(SwitchOutputContext {
+    SwitchOutputContext {
         path,
         path_display,
         branch,
+        switch_arg,
         shell_warning_reason,
         user_wont_be_in_worktree,
         is_git_subcommand,
-    })
+    }
 }
 
-fn print_switch_directory_hint(branch: &str, is_git_subcommand: bool) -> anyhow::Result<()> {
+fn print_switch_directory_hint(switch_arg: &str, is_git_subcommand: bool) {
     if is_git_subcommand {
         eprintln!("{}", hint_message(git_subcommand_warning()));
     } else if super::retired_shell_wrapper_active() {
         super::print_outdated_shell_wrapper_hint_once();
-    } else if should_show_explicit_path_hint()? {
-        eprintln!("{}", hint_message(explicit_path_hint(branch)));
+    } else if should_show_explicit_path_hint() {
+        eprintln!("{}", hint_message(explicit_path_hint(switch_arg)));
     }
-    Ok(())
 }
 
 fn handle_switch_already_at_output(ctx: &SwitchOutputContext) -> Option<PathBuf> {
@@ -627,7 +640,7 @@ fn handle_switch_already_at_output(ctx: &SwitchOutputContext) -> Option<PathBuf>
     None
 }
 
-fn handle_switch_existing_output(ctx: &SwitchOutputContext) -> anyhow::Result<Option<PathBuf>> {
+fn handle_switch_existing_output(ctx: &SwitchOutputContext) -> Option<PathBuf> {
     if let Some(reason) = &ctx.shell_warning_reason {
         eprintln!(
             "{}",
@@ -637,7 +650,7 @@ fn handle_switch_existing_output(ctx: &SwitchOutputContext) -> anyhow::Result<Op
                 ctx.path_display
             ))
         );
-        print_switch_directory_hint(&ctx.branch, ctx.is_git_subcommand)?;
+        print_switch_directory_hint(&ctx.switch_arg, ctx.is_git_subcommand);
     } else if ctx.user_wont_be_in_worktree {
         eprintln!(
             "{}",
@@ -661,7 +674,7 @@ fn handle_switch_existing_output(ctx: &SwitchOutputContext) -> anyhow::Result<Op
         );
     }
 
-    Ok(ctx.user_wont_be_in_worktree.then(|| ctx.path.clone()))
+    ctx.user_wont_be_in_worktree.then(|| ctx.path.clone())
 }
 
 fn maybe_print_worktree_path_hint(created_branch: bool) {
@@ -694,7 +707,7 @@ fn handle_switch_created_output(
     created_branch: bool,
     base_branch: Option<&str>,
     from_remote: Option<&str>,
-) -> anyhow::Result<Option<PathBuf>> {
+) -> Option<PathBuf> {
     eprintln!(
         "{}",
         success_message(format_switch_message(
@@ -714,10 +727,10 @@ fn handle_switch_created_output(
             "{}",
             warning_message(cformat!("Cannot change directory — {reason}"))
         );
-        print_switch_directory_hint(&ctx.branch, ctx.is_git_subcommand)?;
+        print_switch_directory_hint(&ctx.switch_arg, ctx.is_git_subcommand);
     }
 
-    Ok(ctx.user_wont_be_in_worktree.then(|| ctx.path.clone()))
+    ctx.user_wont_be_in_worktree.then(|| ctx.path.clone())
 }
 
 struct BranchDeletionDisplay {
@@ -953,12 +966,15 @@ fn print_switch_message_if_changed(
     let Ok(repo) = Repository::at(main_path) else {
         return Ok(());
     };
-    let Ok(Some(dest_branch)) = repo.worktree_at(main_path).branch() else {
-        return Ok(());
-    };
+    // A detached primary worktree still needs the warning: the caller's
+    // directory is gone either way. Label it the way `wt switch` does, and
+    // address it by path wherever a command names it.
+    let branch = repo.worktree_at(main_path).branch()?;
+    let dest_branch = branch.as_deref().unwrap_or("detached worktree");
 
     let logical_path = super::to_logical_path(main_path);
     let path_display = format_path_for_display(&logical_path);
+    let switch_arg = branch.as_deref().unwrap_or(&path_display);
 
     if super::is_shell_integration_active() {
         // Shell integration active - cd will work
@@ -979,7 +995,7 @@ fn print_switch_message_if_changed(
         eprintln!("{}", hint_message(git_subcommand_warning()));
     } else {
         // Shell integration not active - compute specific reason
-        let reason = compute_shell_warning_reason()?;
+        let reason = compute_shell_warning_reason();
         eprintln!(
             "{}",
             warning_message(cformat!(
@@ -989,10 +1005,10 @@ fn print_switch_message_if_changed(
         // Show appropriate hint based on invocation mode
         if super::retired_shell_wrapper_active() {
             super::print_outdated_shell_wrapper_hint_once();
-        } else if should_show_explicit_path_hint()? {
-            eprintln!("{}", hint_message(explicit_path_hint(&dest_branch)));
+        } else if should_show_explicit_path_hint() {
+            eprintln!("{}", hint_message(explicit_path_hint(switch_arg)));
         } else {
-            print_shell_activation_hint(&repo)?;
+            print_shell_activation_hint(&repo);
         }
     }
     Ok(())
@@ -1104,11 +1120,11 @@ pub fn handle_switch_output(
 
     // Translate to the user's logical (symlink-preserved) path for display messages.
     // The cd directive (above) handles its own translation internally.
-    let ctx = build_switch_output_context(result, branch_info, change_dir)?;
+    let ctx = build_switch_output_context(result, branch_info, change_dir);
 
     let display_path_for_hooks = match result {
         SwitchResult::AlreadyAt(_) => handle_switch_already_at_output(&ctx),
-        SwitchResult::Existing { .. } => handle_switch_existing_output(&ctx)?,
+        SwitchResult::Existing { .. } => handle_switch_existing_output(&ctx),
         SwitchResult::Created {
             created_branch,
             base_branch,
@@ -1119,7 +1135,7 @@ pub fn handle_switch_output(
             *created_branch,
             base_branch.as_deref(),
             from_remote.as_deref(),
-        )?,
+        ),
     };
 
     // The program runs in `destination`, which is the worktree root only when
@@ -1154,7 +1170,7 @@ pub fn execute_user_command(
     redirect_stdout_to_stderr: bool,
 ) -> anyhow::Result<()> {
     super::global::print_outdated_execute_wrapper_warning();
-    let command = super::global::format_exec_argv(argv);
+    let command = worktrunk::shell_exec::shell_join(argv);
 
     // Show what command is being executed (section header + gutter content)
     // Include path when user's shell won't be there (shell integration not active)
@@ -1213,39 +1229,6 @@ pub fn handle_remove_output(
     quiet: bool,
     announcer: &mut HookAnnouncer<'_>,
 ) -> CommandResult<BranchFate> {
-    handle_remove_output_inner(plan, execution, stdin, hook_plan, quiet, false, announcer)
-}
-
-/// Merge may select a source containing another checkout, including the
-/// invoking worktree. Recheck its topology after pre-remove hooks, before the
-/// removal core's final safety gates. This is merge-specific: ordinary remove
-/// and batch prune retain their concurrent staging without a live registry
-/// read before each rename.
-pub fn handle_merge_remove_output(
-    plan: &RemovalPlan,
-    hook_plan: &ApprovedHookPlan,
-    announcer: &mut HookAnnouncer<'_>,
-) -> CommandResult<BranchFate> {
-    handle_remove_output_inner(
-        plan,
-        RemovalExecution::Background(BackgroundFallbackMode::Detached),
-        ForegroundStdin::Inherit,
-        hook_plan,
-        false,
-        true,
-        announcer,
-    )
-}
-
-fn handle_remove_output_inner(
-    plan: &RemovalPlan,
-    execution: RemovalExecution,
-    stdin: ForegroundStdin,
-    hook_plan: &ApprovedHookPlan,
-    quiet: bool,
-    protect_nested_worktrees: bool,
-    announcer: &mut HookAnnouncer<'_>,
-) -> CommandResult<BranchFate> {
     match plan {
         RemovalPlan::Worktree {
             main_path,
@@ -1255,6 +1238,7 @@ fn handle_remove_output_inner(
             deletion_mode,
             target_branch,
             integration_reason,
+            missing_default_branch,
             force_worktree,
             removed_commit,
             branch_checked_out_at,
@@ -1267,13 +1251,13 @@ fn handle_remove_output_inner(
                 deletion_mode: *deletion_mode,
                 target_branch: target_branch.as_deref(),
                 integration_reason: *integration_reason,
+                missing_default_branch: missing_default_branch.is_some(),
                 force_worktree: *force_worktree,
                 removed_commit: removed_commit.as_deref(),
                 branch_checked_out_at: branch_checked_out_at.as_ref(),
                 hook_plan,
                 execution,
                 stdin,
-                protect_nested_worktrees,
             },
             announcer,
         ),
@@ -1796,6 +1780,9 @@ struct WorktreeRemovalContext<'a> {
     /// Planning-time integration verdict (display and retention prediction
     /// only — the deletion re-decides via `delete_branch_if_safe`'s CAS).
     integration_reason: Option<IntegrationReason>,
+    /// The plan's integration check found its cached default-branch target
+    /// missing, so the absent verdict doesn't mean the branch is unmerged.
+    missing_default_branch: bool,
     force_worktree: bool,
     removed_commit: Option<&'a str>,
     /// A surviving checkout of this branch, when one exists. `Some` means the
@@ -1807,7 +1794,6 @@ struct WorktreeRemovalContext<'a> {
     hook_plan: &'a ApprovedHookPlan,
     execution: RemovalExecution,
     stdin: ForegroundStdin,
-    protect_nested_worktrees: bool,
 }
 
 impl WorktreeRemovalContext<'_> {
@@ -1863,7 +1849,6 @@ fn execute_pre_remove_hooks_if_needed(
         &command_ctx,
         worktrunk::HookType::PreRemove,
         &extra_vars,
-        FailureStrategy::FailFast,
         display_path,
     )
 }
@@ -1960,6 +1945,7 @@ fn handle_detached_removed_worktree_output(
                 planner_expected_retention: true,
             },
             "detached",
+            ctx.removed_commit,
             ctx.background_fallback(),
         )
     };
@@ -2051,7 +2037,12 @@ fn handle_named_removed_worktree_background(
     );
 
     display_info.print_message(branch_name, false, None)?;
-    display_info.print_hints(branch_name, ctx.deletion_mode, ctx.integration_reason)?;
+    // A missing cached default branch leaves no verdict, but the branch isn't
+    // known to be unmerged: the deletion below fails naming the stale cache, as
+    // the foreground path reports it, so don't predict here.
+    if !ctx.missing_default_branch {
+        display_info.print_hints(branch_name, ctx.deletion_mode, ctx.integration_reason)?;
+    }
     if let Some(shared) = ctx.branch_checked_out_at {
         print_branch_checked_out_elsewhere(branch_name, shared);
     }
@@ -2077,6 +2068,7 @@ fn handle_named_removed_worktree_background(
             planner_expected_retention,
         },
         branch_name,
+        ctx.removed_commit,
         ctx.background_fallback(),
     );
 
@@ -2109,20 +2101,6 @@ fn handle_removed_worktree_output(
         .has_hooks_for(ctx.worktree_path, &[worktrunk::HookType::PreRemove])
     {
         execute_pre_remove_hooks_if_needed(&repo, &ctx)?;
-    }
-
-    // This read may wait for a registry teardown. Keep it before the final
-    // ownership/lock/dirty gates in the removal core, so edits made during
-    // the wait are checked before staging. Also precede the cd directive:
-    // refusing cleanup must not move the invoking shell.
-    if ctx.protect_nested_worktrees
-        && let Some(nested) = worktrunk::git::remove::nested_worktree(&repo, ctx.worktree_path)?
-    {
-        let name = ctx
-            .branch_name
-            .map_or_else(|| path_dir_name(ctx.worktree_path), |branch| branch)
-            .to_string();
-        return Err(GitError::WorktreeContainsWorktree { name, nested }.into());
     }
 
     // The pre-rename `ensure_clean` catches a hook-dirtied worktree, and the
@@ -2320,29 +2298,22 @@ pub fn execute_shell_command(
 /// Selector for which directive file env vars to pass through to a child shell.
 ///
 /// `Default` (no fields set) scrubs all directive env vars from the child;
-/// [`DirectivePassthrough::inherit_from_env`] reads the current process
-/// environment and re-adds CD.
+/// [`DirectivePassthrough::inherit_from_env`] re-adds the CD file this process
+/// honors.
 #[derive(Debug, Default, Clone)]
 pub struct DirectivePassthrough {
     pub cd_file: Option<std::path::PathBuf>,
 }
 
 impl DirectivePassthrough {
-    /// Pass the CD directive file through to the child, reading the current
-    /// process environment. Used by project aliases and foreground hooks that
-    /// may legitimately emit a `cd` directive.
+    /// Pass through the CD directive file this process honors, so a child
+    /// sees the same file wt would write. Used by project aliases and
+    /// foreground hooks that may legitimately emit a `cd` directive.
     pub fn inherit_from_env() -> Self {
-        use worktrunk::shell_exec::DIRECTIVE_CD_FILE_ENV_VAR;
         Self {
-            cd_file: read_directive_env(DIRECTIVE_CD_FILE_ENV_VAR),
+            cd_file: super::global::cd_directive_file(),
         }
     }
-}
-
-fn read_directive_env(var: &str) -> Option<std::path::PathBuf> {
-    std::env::var_os(var)
-        .map(std::path::PathBuf::from)
-        .filter(|p| !p.as_os_str().is_empty())
 }
 
 #[cfg(test)]

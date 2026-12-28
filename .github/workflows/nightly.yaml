@@ -64,7 +64,7 @@ jobs:
     #
     # `dorny/paths-filter` works against the GitHub API for PR events, so
     # no checkout step is needed.
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     permissions:
       pull-requests: read
     outputs:
@@ -93,7 +93,9 @@ jobs:
     # Every combination of cli/syntax-highlighting/shell-integration-tests/
     # git-wt should compile. Catches regressions in feature gating — including
     # the v0.45.0 case where lib code used a `cli`-gated dependency
-    # unconditionally.
+    # unconditionally. `large-repository-benches` is excluded: it gates only a
+    # bench fixture (`benches/prune.rs`), which neither step builds, so
+    # including it would double every combination for no coverage.
     #
     # Workspace members must use `default-features = false` when depending on
     # worktrunk, or feature unification will mask gating bugs by silently
@@ -110,7 +112,7 @@ jobs:
     # everywhere.
     needs: gate
     if: needs.gate.outputs.run == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     steps:
     - name: 📂 Checkout code
       uses: actions/checkout@v7
@@ -127,7 +129,7 @@ jobs:
         save-if: false
 
     - name: Install cargo-hack
-      uses: taiki-e/install-action@v2.90.8
+      uses: taiki-e/install-action@v2.91.8
       with:
         tool: cargo-hack
 
@@ -137,17 +139,18 @@ jobs:
     - name: Install shells (zsh, fish)
       # Bounded like .github/actions/tend-setup's copy.
       run: |
+        sudo find /etc/apt/sources.list.d -type f ! -name ubuntu.sources -delete
         sudo timeout -k 30 300 apt-get update
         sudo timeout -k 30 300 apt-get install -y zsh fish
 
     - name: Install nushell
       uses: hustcer/setup-nu@v3
       with:
-        version: '0.117.0'
+        version: '0.118.0'
 
-    - run: cargo hack check --feature-powerset --no-dev-deps
+    - run: cargo hack check --feature-powerset --no-dev-deps --exclude-features large-repository-benches
 
-    - run: cargo hack test --feature-powerset
+    - run: cargo hack test --feature-powerset --exclude-features large-repository-benches
 
   full-tests:
     # The full nextest suite on the standard linux/macos/windows matrix —
@@ -169,8 +172,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-24.04
+          - os: ubuntu-26.04
             name: linux
+          # Held on 24.04: its package sources carry Git 2.43.0, which the
+          # install step below pins; newer Ubuntu releases don't ship it.
           - os: ubuntu-24.04
             name: git-2.43.0
             git: '2.43.0'
@@ -189,6 +194,7 @@ jobs:
       if: matrix.git == '2.43.0'
       shell: bash
       run: |
+        sudo find /etc/apt/sources.list.d -type f ! -name ubuntu.sources -delete
         sudo timeout -k 30 300 apt-get update
         git_package_version="$(apt-cache madison git | awk '$3 ~ /^1:2[.]43[.]0-/ { print $3; exit }')"
         if [ -z "$git_package_version" ]; then
@@ -207,15 +213,7 @@ jobs:
       uses: baptiste0928/cargo-install@v3
       with:
         crate: worktrunk
-        version: "=0.83.0"
-
-    - name: "Use fast D: drive for temp files (Windows)"
-      if: runner.os == 'Windows'
-      shell: pwsh
-      run: |
-        New-Item -ItemType Directory -Force -Path "D:\tmp" | Out-Null
-        echo "TEMP=D:\tmp" >> $env:GITHUB_ENV
-        echo "TMP=D:\tmp" >> $env:GITHUB_ENV
+        version: "=0.85.1"
 
     - name: 🧪 Full test suite
       run: wt hook pre-merge --yes insta
@@ -243,6 +241,11 @@ jobs:
     # PTY tests are intentionally off because they read $SHELL from the
     # runner env, which resolves differently on `ubuntu-24.04-arm` and
     # masks musl/arm signal with environment noise.
+    #
+    # The musl rows stay on 24.04. renamore's build script probes for
+    # `renameat2` with `musl-gcc`; newer Ubuntu musl provides it, so the probe
+    # passes and renamore skips its syscall wrapper, but rustc links against
+    # Rust's self-contained musl, which lacks the symbol, and the link fails.
     needs: gate
     if: needs.gate.outputs.run == 'true'
     strategy:
@@ -266,6 +269,7 @@ jobs:
     - name: Install musl-tools
       if: matrix.install == 'musl-tools'
       run: |
+        sudo find /etc/apt/sources.list.d -type f ! -name ubuntu.sources -delete
         sudo timeout -k 30 300 apt-get update
         sudo timeout -k 30 300 apt-get install -y musl-tools
 
@@ -288,7 +292,7 @@ jobs:
     # PRs touching deps.
     needs: gate
     if: needs.gate.outputs.run == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     steps:
     - name: 📂 Checkout code
       uses: actions/checkout@v7
@@ -312,7 +316,7 @@ jobs:
         crate: cargo-udeps
         version: "=0.1.61"
 
-    - uses: clechasseur/rs-cargo@v5.1.2
+    - uses: clechasseur/rs-cargo@v5.1.3
       with:
         command: udeps
         args: --all-targets
@@ -325,7 +329,7 @@ jobs:
     # under-specifies.
     needs: gate
     if: needs.gate.outputs.run == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     steps:
     - name: 📂 Checkout code
       uses: actions/checkout@v7
@@ -372,7 +376,7 @@ jobs:
     # describe ascends to the outer repo) surfaces only on this no-git build.
     needs: gate
     if: needs.gate.outputs.run == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     steps:
     - name: 📂 Checkout code
       uses: actions/checkout@v7
@@ -397,7 +401,7 @@ jobs:
     # docs or link failure opens the nightly-failure issue.
     needs: gate
     if: needs.gate.outputs.run == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     env:
       # Authenticate lychee requests to GitHub to avoid rate limiting
       GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -434,7 +438,7 @@ jobs:
     # take ~10-15 min without a binary cache; nightly cadence absorbs it.
     needs: gate
     if: needs.gate.outputs.run == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     steps:
     - name: 📂 Checkout code
       uses: actions/checkout@v7

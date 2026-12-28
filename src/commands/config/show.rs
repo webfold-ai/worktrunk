@@ -19,16 +19,14 @@ use worktrunk::path::format_path_for_display;
 use worktrunk::shell::{
     FileDetectionResult, Shell, ZshStartupScope, probe_zsh_compdef, scan_for_detection_details,
 };
-use worktrunk::shell_exec::Cmd;
+use worktrunk::shell_exec::{Cmd, program_installed};
 use worktrunk::styling::{
     FormattedMessage, eprint, error_message, format_bash_with_gutter, format_heading, format_toml,
     format_with_gutter, hint_message, info_message, warning_message,
 };
 
 use crate::cli::{SwitchFormat, version_str};
-use crate::commands::configure_shell::{
-    ConfigAction, ConfigureResult, ShellConfigError, scan_shell_configs,
-};
+use crate::commands::configure_shell::{ConfigAction, ConfigureResult, scan_shell_configs};
 use crate::commands::list::ci_status::{auth_host, tool_available};
 use crate::help_pager::show_help_in_pager;
 use crate::llm::test_commit_generation;
@@ -73,19 +71,19 @@ pub fn handle_config_show(full: bool, format: SwitchFormat) -> anyhow::Result<()
     render_shell_status(&mut show_output)?;
 
     // Render Claude Code status (only when claude CLI is available)
-    if super::plugins::is_claude_available() {
+    if program_installed("claude") {
         show_output.push('\n');
         render_claude_code_status(&mut show_output)?;
     }
 
     // Render Codex status (only when codex CLI is available)
-    if is_codex_available() {
+    if program_installed("codex") {
         show_output.push('\n');
         render_codex_status(&mut show_output)?;
     }
 
     // Render OpenCode status (only when opencode CLI is available)
-    if is_opencode_available() {
+    if program_installed("opencode") {
         show_output.push('\n');
         show_output.push_str(&file_plugin_status(
             "OPENCODE",
@@ -96,7 +94,7 @@ pub fn handle_config_show(full: bool, format: SwitchFormat) -> anyhow::Result<()
     }
 
     // Render oh-my-pi status (only when the oh-my-pi CLI is available)
-    if super::omp::is_omp_available() {
+    if program_installed("omp") {
         show_output.push('\n');
         show_output.push_str(&file_plugin_status(
             "OH-MY-PI",
@@ -107,7 +105,7 @@ pub fn handle_config_show(full: bool, format: SwitchFormat) -> anyhow::Result<()
     }
 
     // Render Pi status (only when the Pi CLI is available)
-    if super::pi::is_pi_available() {
+    if program_installed("pi") {
         show_output.push('\n');
         show_output.push_str(&file_plugin_status(
             "PI",
@@ -117,10 +115,21 @@ pub fn handle_config_show(full: bool, format: SwitchFormat) -> anyhow::Result<()
         ));
     }
 
-    // Render Gemini status (only when gemini CLI is available)
-    if is_gemini_available() {
+    // Render Antigravity status (only when agy CLI is available)
+    if program_installed("agy") {
         show_output.push('\n');
-        render_gemini_status(&mut show_output)?;
+        render_antigravity_status(&mut show_output)?;
+    }
+
+    // Render Copilot CLI status (only when copilot CLI is available)
+    if program_installed("copilot") {
+        show_output.push('\n');
+        show_output.push_str(&file_plugin_status(
+            "COPILOT CLI",
+            "wt config plugins copilot install",
+            super::copilot::is_plugin_installed(),
+            super::copilot::plugin_file_exists(),
+        ));
     }
 
     // Run full diagnostic checks if requested (includes slow network calls)
@@ -137,7 +146,7 @@ pub fn handle_config_show(full: bool, format: SwitchFormat) -> anyhow::Result<()
     show_help_in_pager(&show_output, true)?;
 
     if invalid {
-        return Err(WorktrunkError::AlreadyDisplayed { exit_code: 1 }.into());
+        return Err(WorktrunkError::AlreadyDisplayed.into());
     }
 
     Ok(())
@@ -240,7 +249,7 @@ fn handle_config_show_json() -> anyhow::Result<()> {
     eprint!("{diagnostics}");
 
     if invalid {
-        return Err(WorktrunkError::AlreadyDisplayed { exit_code: 1 }.into());
+        return Err(WorktrunkError::AlreadyDisplayed.into());
     }
 
     Ok(())
@@ -290,7 +299,7 @@ fn parse_user_config(
     path: &Path,
     kind: ConfigFileKind,
 ) -> Result<UserConfig, ConfigError> {
-    let migrated = worktrunk::config::migrate_content(contents);
+    let migrated = worktrunk::config::migrate_content(contents, kind);
     let config = toml::from_str::<UserConfig>(&migrated)
         .map_err(|err| ConfigError::Parse(ConfigParseError::new(kind, path, err)))?;
     config.validate()?;
@@ -302,7 +311,7 @@ fn parse_project_config_json(
     path: &Path,
     diagnostics: &mut String,
 ) -> anyhow::Result<Option<serde_json::Value>> {
-    let migrated = worktrunk::config::migrate_content(contents);
+    let migrated = worktrunk::config::migrate_content(contents, ConfigFileKind::Project);
     match toml::from_str::<ProjectConfig>(&migrated) {
         Ok(config) => Ok(Some(serde_json::to_value(config)?)),
         Err(error) => {
@@ -318,15 +327,6 @@ fn parse_project_config_json(
 
 // ==================== Helper Functions ====================
 
-/// Check if Codex CLI is available
-pub(super) fn is_codex_available() -> bool {
-    // Allow tests to override detection
-    if let Ok(val) = std::env::var("WORKTRUNK_TEST_CODEX_INSTALLED") {
-        return val == "1";
-    }
-    which::which("codex").is_ok()
-}
-
 // ==================== Render Functions ====================
 
 /// Existing state is neutral; an action the reader can take belongs on its own row.
@@ -340,7 +340,7 @@ fn state_with_advice(state: &str, advice: Option<String>) -> String {
 }
 
 /// Render CLAUDE CODE section (plugin and statusline status).
-/// Caller must check `is_claude_available()` first.
+/// Caller must check `program_installed("claude")` first.
 fn render_claude_code_status(out: &mut String) -> anyhow::Result<()> {
     writeln!(out, "{}", format_heading("CLAUDE CODE", None))?;
 
@@ -383,7 +383,7 @@ fn render_claude_code_status(out: &mut String) -> anyhow::Result<()> {
 }
 
 /// Render CODEX section (plugin install hint).
-/// Caller must check `is_codex_available()` first.
+/// Caller must check `program_installed("codex")` first.
 fn render_codex_status(out: &mut String) -> anyhow::Result<()> {
     writeln!(out, "{}", format_heading("CODEX", None))?;
     writeln!(out, "{}", info_message("Codex CLI available"))?;
@@ -398,23 +398,14 @@ fn render_codex_status(out: &mut String) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Check if OpenCode CLI is available
-fn is_opencode_available() -> bool {
-    // Allow tests to override detection
-    if let Ok(val) = std::env::var("WORKTRUNK_TEST_OPENCODE_INSTALLED") {
-        return val == "1";
-    }
-    which::which("opencode").is_ok()
-}
-
 /// The section for a plugin the installer writes as a plain file: a heading,
 /// then neutral state and, when needed, separate installation/update advice.
 /// Includes the trailing newline the caller would add.
 ///
-/// OpenCode, Pi, and oh-my-pi each install one file and each report the same
-/// three states, differing only in the heading and the command that writes the
-/// file — so they share this rather than keeping a copy apiece. Callers check
-/// their own `is_*_available()` first, and answer `installed` / `file_exists`
+/// OpenCode, Pi, oh-my-pi, and Copilot CLI each install one file and each report
+/// the same three states, differing only in the heading and the command that
+/// writes the file — so they share this rather than keeping a copy apiece. Callers
+/// check `program_installed` first, and answer `installed` / `file_exists`
 /// from their own module.
 fn file_plugin_status(
     heading: &str,
@@ -438,44 +429,21 @@ fn file_plugin_status(
     format!("{}\n{status}\n", format_heading(heading, None))
 }
 
-/// Check if Gemini CLI is available
-fn is_gemini_available() -> bool {
-    // Allow tests to override detection
-    if let Ok(val) = std::env::var("WORKTRUNK_TEST_GEMINI_INSTALLED") {
-        return val == "1";
-    }
-    which::which("gemini").is_ok()
-}
+/// Render ANTIGRAVITY section (plugin status).
+/// Caller must check `program_installed("agy")` first.
+fn render_antigravity_status(out: &mut String) -> anyhow::Result<()> {
+    writeln!(out, "{}", format_heading("ANTIGRAVITY", None))?;
 
-/// Whether Gemini CLI lists the worktrunk extension, or `None` where its
-/// answer cannot be read.
-///
-/// `gemini extensions list -o json` prints a bare array of extension objects
-/// carrying the `name` the install was made under. The question goes to
-/// Gemini for the reason [`super::harness_listing`] gives: the alternative is
-/// reading `~/.gemini/extensions/`, whose layout is Gemini's to change, and a
-/// layout that changed would read here as an extension that was never
-/// installed.
-fn is_gemini_extension_installed() -> Option<bool> {
-    let listed = super::harness_listing("gemini", &["extensions", "list", "-o", "json"])?;
-    super::listing_names(listed.as_array()?, "name", "worktrunk")
-}
-
-/// Render GEMINI CLI section (extension status).
-/// Caller must check `is_gemini_available()` first.
-fn render_gemini_status(out: &mut String) -> anyhow::Result<()> {
-    writeln!(out, "{}", format_heading("GEMINI CLI", None))?;
-
-    if is_gemini_extension_installed() == Some(true) {
-        writeln!(out, "{}", info_message("Extension installed"))?;
+    if super::antigravity::is_plugin_installed() == Some(true) {
+        writeln!(out, "{}", info_message("Plugin installed"))?;
     } else {
         writeln!(
             out,
             "{}",
             state_with_advice(
-                "Extension not installed",
+                "Plugin not installed",
                 Some(cformat!(
-                    "To install, run <underline>gemini extensions install https://github.com/max-sixty/worktrunk</>"
+                    "To install, run <underline>wt config plugins antigravity install</>"
                 ))
             )
         )?;
@@ -538,10 +506,10 @@ fn render_diagnostics(out: &mut String, repo: Option<&Repository>) -> anyhow::Re
                 .primary_remote()
                 .ok()
                 .and_then(|remote| repo.effective_remote_url(&remote));
-            let host = auth_host(repo, remote_url);
+            let host = auth_host(remote_url);
             let authenticated = installed
                 && match &host {
-                    Some(host) => remote_ref::is_authed_for(platform, host)?,
+                    Some(host) => remote_ref::is_authed_for(platform, host),
                     None => false,
                 };
             let name = match platform {
@@ -900,7 +868,7 @@ fn render_project_config(out: &mut String, repo: Option<&Repository>) -> anyhow:
 
     // Match ProjectConfig::load's on-disk then object-store source order.
     let on_disk = repo.project_config_path()?;
-    let (config_path, contents) = match &on_disk {
+    let (config_path, contents, from_object_store) = match &on_disk {
         Some(path) if path.exists() => {
             let source = format!("@ {}", format_path_for_display(path));
             write_heading_and_identifier(out, repo, &source)?;
@@ -911,13 +879,13 @@ fn render_project_config(out: &mut String, repo: Option<&Repository>) -> anyhow:
                     return Ok(true);
                 }
             };
-            (path.clone(), contents)
+            (path.clone(), contents, false)
         }
         _ => match repo.default_branch_project_config_content() {
             Some((object_store_contents, spec)) => {
                 let source = format!("@ {} (from object store)", spec.to_string_lossy());
                 write_heading_and_identifier(out, repo, &source)?;
-                (spec, object_store_contents)
+                (spec, object_store_contents, true)
             }
             None => {
                 let Some(path) = on_disk else {
@@ -955,9 +923,30 @@ fn render_project_config(out: &mut String, repo: Option<&Repository>) -> anyhow:
     ) {
         Ok(result) => {
             if let Some(info) = result.info {
-                out.push_str(&worktrunk::config::format_deprecation_details(
-                    &info, &contents,
-                ));
+                if from_object_store {
+                    // No file on disk for `wt config update` to rewrite: the
+                    // fix is a commit to the default branch's copy.
+                    out.push_str(&worktrunk::config::format_deprecation_warnings(&info));
+                    let branch = repo.default_branch().unwrap_or_default();
+                    let _ = writeln!(
+                        out,
+                        "{}",
+                        hint_message(cformat!(
+                            "To apply these updates, commit them to <underline>.config/wt.toml</> on <underline>{branch}</>"
+                        ))
+                    );
+                    let migrated = worktrunk::config::compute_migrated_content(
+                        &contents,
+                        ConfigFileKind::Project,
+                    );
+                    out.push_str(&worktrunk::config::format_migration_diff_block(
+                        &contents, &migrated, "wt.toml",
+                    ));
+                } else {
+                    out.push_str(&worktrunk::config::format_deprecation_details(
+                        &info, &contents,
+                    ));
+                }
                 true
             } else {
                 false
@@ -1299,8 +1288,7 @@ fn render_shell_status(out: &mut String) -> anyhow::Result<()> {
     let cmd = crate::binary_name();
     let scan_result = match scan_shell_configs(None, true, &cmd) {
         Ok(r) => r,
-        Err(e @ ShellConfigError::Interrupted(_)) => return Err(e.into()),
-        Err(ShellConfigError::Failed(e)) => {
+        Err(e) => {
             writeln!(
                 out,
                 "{}",
@@ -1310,9 +1298,7 @@ fn render_shell_status(out: &mut String) -> anyhow::Result<()> {
         }
     };
 
-    // Get detection details to show matched lines inline. The PowerShell
-    // profile query is answered once per process, so a cancelled one already
-    // ended the scan above and can't surface here.
+    // Get detection details to show matched lines inline.
     let detection_results = scan_for_detection_details(&cmd).unwrap_or_default();
 
     // Check for legacy fish conf.d path (deprecated location from before #566)

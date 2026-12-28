@@ -28,11 +28,10 @@ use std::path::Path;
 
 use anyhow::Context;
 use color_print::cformat;
-use worktrunk::config::{Approvals, ProjectId, require_approvals_path};
+use worktrunk::config::{Approvals, ProjectId, require_approvals_location};
 use worktrunk::git::{GitError, HookType};
 use worktrunk::styling::{
-    INFO_SYMBOL, WARNING_SYMBOL, eprint, eprintln, format_heading, hint_message, prompt_message,
-    stderr, warning_message,
+    INFO_SYMBOL, WARNING_SYMBOL, eprintln, format_heading, hint_message, stderr, warning_message,
 };
 
 use super::hook_filter::ParsedFilter;
@@ -82,8 +81,9 @@ pub fn approve_command_batch(
         .iter()
         .map(|cmd| cmd.command.template.clone())
         .collect();
-    let save_result = require_approvals_path()
-        .and_then(|path| approvals.approve_commands(project_id.to_string(), commands, &path));
+    let save_result = require_approvals_location().and_then(|location| {
+        approvals.approve_commands(project_id.to_string(), commands, &location)
+    });
     if let Err(e) = save_result {
         eprintln!(
             "{}",
@@ -185,19 +185,7 @@ fn prompt_for_batch_approval_with_header(
     worktrunk::styling::eprintln!();
     stderr().flush()?;
 
-    // One write for the whole prompt, trailing space included: a split write
-    // lets typed input echo between the pieces.
-    let prompt = format!(
-        "{} ",
-        prompt_message(cformat!("Allow and remember? <bold>[y/N]</>"))
-    );
-    eprint!("{prompt}");
-    stderr().flush()?;
-
-    let mut response = String::new();
-    io::stdin().read_line(&mut response)?;
-
-    Ok(response.trim().eq_ignore_ascii_case("y"))
+    Ok(crate::output::prompt::prompt_yes_no("Allow and remember?")?)
 }
 
 /// Approve a project-config alias before execution.

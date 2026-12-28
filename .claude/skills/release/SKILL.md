@@ -63,6 +63,18 @@ metadata:
     ```bash
     gh run list --workflow=release.yaml --event=push --branch=vX.Y.Z --limit 1 --json databaseId --jq '.[0].databaseId'
     ```
+    Nothing publishes until the Windows build's SignPath signing request is approved. SignPath Foundation's terms require manual approval of each release. max-sixty, the project's Approver, has decided that the agent running the release gives that approval for him, so you approve the request as max-sixty after confirming it comes from this release's build. A request from any other build is one nobody meant to sign; approve nothing, and report it to max-sixty.
+
+    When the Windows build reaches the `Submit SignPath signing request` step, call SignPath's REST API with max-sixty's API token in `TOKEN` (1Password `op://Max/SignPath API Token/credential`), kept out of output:
+    ```bash
+    API=https://app.signpath.io/Api/v1/56bf7020-7661-4b4e-ad77-b627278eaefd/SigningRequests
+    AUTH="Authorization: Bearer $TOKEN"
+    curl -sfH "$AUTH" "$API?projectSlug=worktrunk&signingPolicySlug=release-signing&signingRequestStatus=WaitingForApproval" | jq -r '.signingRequests[].signingRequestId'
+    curl -sfH "$AUTH" "$API/<id>" | jq '{status, parameters, origin}'
+    curl -sfX POST -H "$AUTH" "$API/<id>/Approve"
+    ```
+    Approve the request whose `origin` names this repository, the `vX.Y.Z` tag (`repositoryData.branchName` holds the bare tag), the tag's commit (`git rev-parse vX.Y.Z^{commit}`), and this run's current attempt as its build (`buildData.url` ends in `/actions/runs/<run-id>/attempts/<n>`). Requests from earlier attempts that timed out stay waiting; leave them. If the job times out before approval, re-run the failed jobs and approve the new attempt's request. SignPath's connector refuses a request from a run's fourth attempt ("Too many workflow reruns"). Once a run's re-runs are used up and the version hasn't published anywhere (no crates.io version, no GitHub release), deleting the tag and pushing it again on the same commit starts a fresh run; ask max-sixty first, since it deletes a pushed tag. If the token is missing or the API refuses it, send max-sixty the Windows job's link instead: its live log shows the request's URL ("You can view the signing request here"), and `gh` shows no log until the job ends. If a request is denied, stop and report it.
+
     If the run fails, re-run its failed jobs when the cause is transient. Otherwise land the fix on `main` and release it as the next patch version, leaving the vX.Y.Z tag in place. Installers such as aqua check that the signing certificate names `release.yaml@refs/tags/<version>`, so each version's release has to come from the run its own tag push started.
 
 `release.yaml` builds binaries and publishes to crates.io, Homebrew, winget, AUR, and PyPI (experimental) automatically.
@@ -83,7 +95,7 @@ Give each a distinct charter. At least two receive no grep and no keyword list, 
 
 - **Behavioral (no grep):** read each change and ask what it could destroy: files, branches, worktrees, uncommitted or untracked work, committed-but-unpushed commits. Flag any change whose worst case is lost user data.
 - **Blast-radius (no grep):** for every function and file the diff touches, trace callers and callees. Flag any path that can now reach a destructive primitive (branch deletion, worktree removal, filesystem removal, history rewrite), even when that call sits outside the diff.
-- **Automation diff (no grep):** compare shipped automation before and after: `plugins/*/hooks/hooks.json`, `hooks/hooks.json`, `plugins/*/hooks/wt.sh`, and skill or alias examples users copy. Flag any new or altered invocation that removes or force-overwrites anything.
+- **Automation diff (no grep):** compare shipped automation before and after: `plugins/*/hooks/hooks.json`, `plugins/*/hooks.json`, `plugins/*/.codex-plugin/plugin.json` (inline hooks), `plugins/*/hooks/wt.sh`, `plugins/*/hooks/wt.cmd`, and skill or alias examples users copy. Flag any new or altered invocation that removes or force-overwrites anything.
 - **Keyword scan (grep):** one finder runs the pattern filter over the full diff as a cross-check, never as the primary method. It takes no pathspec; a path allowlist would recreate the blind spots the no-grep finders exist to avoid (the densest destructive code, the tree walk in `src/remove_dir.rs`, sits outside `src/git/`).
   ```bash
   git log v<last-version>..HEAD -p \
@@ -355,11 +367,11 @@ Recommendation: Minor release (0.3.0) — new features, no breaking changes
 - **Second digit** (0.1.0 → 0.2.0): Backward incompatible changes
 - **Third digit** (0.1.0 → 0.1.1): Everything else
 
-Current project status: maturing mode (see [AGENTS.md › Project Status](../../../AGENTS.md)). External interfaces — the config file format (`wt.toml`, user config) and CLI flags/arguments — carry compatibility weight, so breaks there need justification (a real improvement, not cleanup) and prefer deprecation warnings over silent breaks. Everything else, including the internal and library APIs, stays flexible: worktrunk ships breaking library changes freely and bumps the version each time, putting no weight on the existing internal APIs.
+Per [AGENTS.md › Project Status](../../../AGENTS.md), config formats (`wt.toml`, user config), CLI arguments and exit statuses are protected interfaces. They carry compatibility weight, so breaks there need justification (a real improvement, not cleanup) and prefer deprecation warnings over silent breaks. Everything else, including the internal and library APIs, stays flexible: worktrunk ships breaking library changes freely and bumps the version each time, putting no weight on the existing internal APIs.
 
 ## Library API Compatibility
 
-Worktrunk is a CLI tool. The `[lib]` crate in `Cargo.toml` does expose a public API, but it is **not a compatibility surface** — per [AGENTS.md › Project Status](../../../AGENTS.md) there are no Rust library compatibility concerns, and the project ships breaking library changes freely, bumping the version each time (see the "Breaking library API" entries in `CHANGELOG.md`). Downstream crates are expected to pin.
+Worktrunk is a CLI tool. The `[lib]` crate in `Cargo.toml` does expose a public API, but it is **not a compatibility surface** — [AGENTS.md › Project Status](../../../AGENTS.md) lists internal APIs as flexible, and the project ships breaking library changes freely, bumping the version each time (see the "Breaking library API" entries in `CHANGELOG.md`). Downstream crates are expected to pin.
 
 `cargo-semver-checks` is therefore an **advisory bump-level input**, not a gate that commits us to keeping the API stable for downstream crates. It compares the current public API against the last version published to crates.io and reports semver-relevant changes — a useful signal for choosing the bump:
 

@@ -4,6 +4,8 @@
 #
 # To create a starter file with commented-out examples, run `wt config create --project`.
 #
+# To keep a repository's project config out of the repository, point `project-config` (https://worktrunk.dev/config/#private-project-config) in user config at a file of your own.
+#
 # ## Project hooks
 #
 # Project hooks apply to this repository only. See `wt hook` (https://worktrunk.dev/hook/) for hook types, execution order, and examples.
@@ -25,9 +27,10 @@
 #
 # [forge]
 # platform = "github"  # or "gitlab", "gitea" (experimental), "azure-devops" (experimental)
-# hostname = "github.example.com"  # Example: API host (GHE / self-hosted GitLab)
 #
-# When many repositories share one self-hosted host, name it once in user config with a pattern-keyed `[projects]` entry (https://worktrunk.dev/config/#user-project-specific-settings) instead of repeating this block in each repo. A repository's own `[forge]` still wins, field by field.
+# `gh` and `glab` find the forge host from the remote URL, following an SSH host alias to its `HostName` in `~/.ssh/config`. CI status for a GitHub branch without a PR is the exception: it reaches a GitHub Enterprise host only when the remote URL names that host and `gh` is logged in there.
+#
+# When many repositories share one self-hosted host, name it once in user config with a pattern-keyed `[projects]` entry (https://worktrunk.dev/config/#user-project-specific-settings) instead of repeating this block in each repo. A repository's own `[forge]` still wins.
 #
 # ## Commit-message append
 #
@@ -43,12 +46,14 @@
 #
 # ## Copy-ignored excludes
 #
-# Additional excludes for `wt step copy-ignored`:
+# Include patterns, additional excludes, and copy-on-write settings for `wt step copy-ignored`:
 #
 # [step.copy-ignored]
+# include = [".env", "node_modules/", "target/"]   # Used in place of .worktreeinclude
 # exclude = [".cache/", ".turbo/"]
+# reflink-only = false   # Skip copying when copy-on-write reflinks are not supported
 #
-# Built-in excludes (VCS metadata and tool-state directories) always apply; the `wt step copy-ignored` docs (https://worktrunk.dev/step/#wt-step-copy-ignored) list them. User config and project config exclusions are combined.
+# Built-in excludes (VCS metadata and tool-state directories) always apply; the `wt step copy-ignored` docs (https://worktrunk.dev/step/#wt-step-copy-ignored) list them. User config and project config exclusions are combined; for `include` and `reflink-only`, user config overrides project config.
 #
 # ## Project aliases
 #

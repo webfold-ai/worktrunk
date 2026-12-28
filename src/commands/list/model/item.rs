@@ -68,11 +68,11 @@ pub struct WorktreeData {
     /// Whether the working tree has merge conflicts in tracked files. `None` =
     /// not yet loaded; `Some` = loaded. Fed by the `WorkingTreeDiff` task.
     pub has_conflicts: Option<bool>,
-    /// Result of `WorkingTreeConflicts` task (`--full` mode only). Outer `None`
-    /// = task hasn't run yet. Outer `Some(None)` = task ran but working tree
-    /// had no tracked result, so fall back to the committed-HEAD merge-tree
-    /// check. Outer `Some(Some(b))` = tracked working tree state was probed,
-    /// `b` is the conflict result.
+    /// Result of `WorkingTreeConflicts` task. Outer `None` = task hasn't run
+    /// yet. Outer `Some(None)` = task ran but working tree had no tracked
+    /// result, so fall back to the committed-HEAD merge-tree check. Outer
+    /// `Some(Some(b))` = tracked working tree state was probed, `b` is the
+    /// conflict result.
     pub has_working_tree_conflicts: Option<Option<bool>>,
     /// Git operation in progress. Outer `None` = not yet loaded;
     /// `Some(None)` = loaded, no operation in progress.
@@ -374,11 +374,15 @@ pub struct ListData {
 }
 
 /// Fact families whose collection is gated (`--full`, `[list] summary`).
-/// Ungated families (working tree, counts, diffs) are always requested.
-/// Serialized as-is into the schema-2 JSON envelope's `collected` field,
-/// disambiguating "absent because not requested".
+/// Ungated families (working tree, counts, diffs) are requested unless
+/// `--minimal` skips every task. Serialized as-is into the schema-2 JSON
+/// envelope's `collected` field, disambiguating "absent because not requested".
 #[derive(Debug, Clone, Copy, Default, serde::Serialize, schemars::JsonSchema)]
 pub struct Collected {
+    /// `--minimal`: only the inventory was collected, so every per-row fact
+    /// beyond identity is absent. Serialized only when true.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub minimal: bool,
     /// Forge CI/PR data was fetched.
     pub ci: bool,
     /// LLM branch summaries were generated.

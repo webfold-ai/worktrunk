@@ -4,7 +4,7 @@ description: "Remove worktree; delete branch if merged. Defaults to the current 
 sidebar:
   order: 13
 ---
-<!-- ⚠️ AUTO-GENERATED from `wt remove --help-page` — edit src/cli/mod.rs to update -->
+<!-- ⚠️ AUTO-GENERATED from `wt remove --help-page` — edit src/cli/ to update -->
 
 Remove worktree; delete branch if merged. Defaults to the current worktree.
 
@@ -107,7 +107,7 @@ $ wt remove --reap feature
 
 To avoid killing work the user did not mean to kill, two guards keep `--reap` conservative:
 
-- **Interactive processes are spared.** A process holding a controlling terminal — an interactive shell, or a terminal editor such as `vim` with unsaved buffers — is never reaped. Only detached processes remain candidates.
+- **Interactive processes are spared.** A process holding a controlling terminal — an interactive shell, or a terminal editor such as `vim` with unsaved buffers — is never reaped, and neither is a process it descends from, such as the tmux server it runs in. The processes `wt` itself descends from are spared too. Only detached processes remain candidates.
 - **Discovery is by working directory only.** A process that started in the worktree and later changed directory, or a daemon that reparented to `init`, no longer reports a directory under the worktree and is not found. To reliably reap those, launch them with [`wt step tether`](/step/#wt-step-tether), which kills the whole process group when the worktree is removed.
 
 Unix only; on Windows `--reap` is rejected.
@@ -161,9 +161,6 @@ Options:
       --delete-branch
           Delete branch after removal (overrides config [remove] delete-branch = false)
 
-  -D, --force-delete
-          Delete unmerged branches
-
       --foreground
           Run removal in foreground (block until complete)
 
@@ -173,6 +170,9 @@ Options:
           Before removal, terminate processes whose working directory is under the worktree — dev
           servers, watchers, language servers. Processes holding a controlling terminal (interactive
           shells, terminal editors) are left alone. Unix only.
+
+  -D, --force-delete
+          Delete unmerged branches
 
   -f, --force
           Force worktree removal

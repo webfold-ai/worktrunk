@@ -4,7 +4,7 @@
 //! the actual shell wrapper (wt_exec in bash/zsh/fish).
 //!
 //! These tests ensure that:
-//! - Directives are never leaked to users
+//! - The shell ends in the directory wt directed it to
 //! - Output is properly formatted for humans
 //! - Shell integration works end-to-end as users experience it
 //!
@@ -31,8 +31,11 @@
 // =============================================================================
 
 // Shared imports (both platforms)
-use crate::common::{TestRepo, shell::shell_binary, wt_bin};
-use std::process::Command;
+use crate::common::{
+    TestRepo,
+    shell::{generate_init_code as generate_wrapper, shell_binary},
+    wt_bin,
+};
 
 use worktrunk::shell;
 
@@ -41,7 +44,7 @@ use worktrunk::shell;
 use {
     crate::common::{add_pty_filters, canonicalize, wait_for_file_content},
     insta::assert_snapshot,
-    std::{fs, path::PathBuf, sync::LazyLock},
+    std::{fs, path::PathBuf, process::Command, sync::LazyLock},
 };
 
 /// Output from executing a command through a shell wrapper
@@ -51,6 +54,9 @@ struct ShellOutput {
     combined: String,
     /// Exit code from the command
     exit_code: i32,
+    /// The shell's working directory after the `wt` call, as recorded by a
+    /// script from [`build_shell_script`]
+    final_dir: Option<std::path::PathBuf>,
 }
 
 /// Regex for detecting bash job control messages
@@ -60,16 +66,26 @@ static JOB_CONTROL_REGEX: LazyLock<regex::Regex> =
     LazyLock::new(|| regex::Regex::new(r"\[\d+\][+-]?\s+(Done|\d+)").unwrap());
 
 impl ShellOutput {
-    /// Check if output contains no directive leaks
-    fn assert_no_directive_leaks(&self) {
-        assert!(
-            !self.combined.contains("__WORKTRUNK_CD__"),
-            "Output contains leaked __WORKTRUNK_CD__ directive:\n{}",
-            self.combined
-        );
-        assert!(
-            !self.combined.contains("__WORKTRUNK_EXEC__"),
-            "Output contains leaked __WORKTRUNK_EXEC__ directive:\n{}",
+    /// Assert the shell ended in `expected` after the `wt` call.
+    ///
+    /// wt hands the wrapper its target directory through the file named by
+    /// `WORKTRUNK_DIRECTIVE_CD_FILE`. A wrapper that doesn't name the file,
+    /// doesn't read it, or skips the `cd` leaves the shell where it started.
+    fn assert_final_dir(&self, expected: &std::path::Path) {
+        let Some(final_dir) = &self.final_dir else {
+            panic!(
+                "The script did not record the shell's final directory.\nOutput:\n{}",
+                self.combined
+            );
+        };
+        let canonical = |path: &std::path::Path| {
+            worktrunk::testing::canonicalize(path)
+                .unwrap_or_else(|e| panic!("failed to canonicalize {}: {e}", path.display()))
+        };
+        assert_eq!(
+            canonical(final_dir),
+            canonical(expected),
+            "The shell ended in the wrong directory.\nOutput:\n{}",
             self.combined
         );
     }
@@ -99,6 +115,15 @@ impl ShellOutput {
     }
 }
 
+/// Path where wt creates the worktree for `branch_dir` (the branch name with
+/// `/` replaced by `-`) under the default `../{{ repo }}.{{ branch }}` template.
+fn sibling_worktree(repo: &TestRepo, branch_dir: &str) -> std::path::PathBuf {
+    repo.root_path()
+        .parent()
+        .unwrap()
+        .join(format!("repo.{branch_dir}"))
+}
+
 /// Insta settings for shell wrapper tests.
 ///
 /// Inherits snapshot_path and path filters from TestRepo (bound to scope),
@@ -108,58 +133,6 @@ fn shell_wrapper_settings() -> insta::Settings {
     let mut settings = insta::Settings::clone_current();
     add_pty_filters(&mut settings);
     settings
-}
-
-/// Generate a shell wrapper script using the actual `wt config shell init` command
-fn generate_wrapper(repo: &TestRepo, shell: &str) -> String {
-    let wt_bin = wt_bin();
-
-    let mut cmd = Command::new(&wt_bin);
-    cmd.arg("config").arg("shell").arg("init").arg(shell);
-
-    // Configure environment
-    repo.configure_wt_cmd(&mut cmd);
-
-    let output = cmd.output().unwrap_or_else(|e| {
-        panic!(
-            "Failed to run wt config shell init {}: {} (binary: {})",
-            shell,
-            e,
-            wt_bin.display()
-        )
-    });
-
-    if !output.status.success() {
-        panic!(
-            "wt config shell init {} failed with exit code: {:?}\nOutput:\n{}",
-            shell,
-            output.status.code(),
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
-
-    String::from_utf8(output.stdout)
-        .unwrap_or_else(|_| panic!("wt config shell init {} produced invalid UTF-8", shell))
-}
-
-/// Generate shell completions script for the given shell
-///
-/// Note: Fish completions are custom (use $WORKTRUNK_BIN to bypass shell wrapper).
-/// Bash and Zsh use inline lazy loading in the init script.
-#[cfg(unix)]
-fn generate_completions(_repo: &TestRepo, shell: &str) -> String {
-    match shell {
-        "fish" => {
-            // Fish uses a custom completion that bypasses the shell wrapper
-            r#"# worktrunk completions for fish - uses $WORKTRUNK_BIN to bypass shell wrapper
-complete --keep-order --exclusive --command wt --arguments "(COMPLETE=fish \$WORKTRUNK_BIN -- (commandline --current-process --tokenize --cut-at-cursor) (commandline --current-token))"
-"#.to_string()
-        }
-        _ => {
-            // Bash and Zsh use inline lazy loading in the init script
-            String::new()
-        }
-    }
 }
 
 /// Quote a shell argument if it contains special characters
@@ -172,7 +145,9 @@ fn quote_arg(arg: &str) -> String {
 }
 
 /// Always quote a string for shell use, properly escaping single quotes.
-/// Handles paths like `/path/to/worktrunk.'∅'/target/debug/wt`
+/// Handles paths like `/path/to/worktrunk.'∅'/target/debug/wt`. Unlike
+/// `shell_escape`, it quotes plain paths too, which Nushell's `$env.KEY = …`
+/// assignments in `wrapper_env_vars` need.
 fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
@@ -252,12 +227,25 @@ fn append_wrapper_setup(script: &mut String, shell_name: &str, repo: &TestRepo) 
     script.push('\n');
 }
 
+/// Environment variable naming the file where a [`build_shell_script`] script
+/// records the shell's working directory after the `wt` call.
+const FINAL_DIR_FILE_ENV: &str = "WORKTRUNK_TEST_FINAL_DIR_FILE";
+
 /// Build a shell script that sources the wrapper and runs a command
+///
+/// After the `wt` call, the script writes the shell's working directory to the
+/// file named by [`FINAL_DIR_FILE_ENV`], silently and keeping `wt`'s exit
+/// status, so tests can check that the wrapper applied wt's `cd`.
 fn build_shell_script(shell: &str, repo: &TestRepo, subcommand: &str, args: &[&str]) -> String {
     let mut script = String::new();
     append_wrapper_setup(&mut script, shell, repo);
 
-    // Build the command
+    // Build the command. Nushell records the directory in a `finally`, which
+    // keeps the call as the script's last expression: its value prints, and
+    // its failure becomes the script's exit status, exactly as without it.
+    if shell == "nu" {
+        script.push_str("try { ");
+    }
     script.push_str("wt ");
     script.push_str(subcommand);
     for arg in args {
@@ -288,6 +276,20 @@ fn build_shell_script(shell: &str, repo: &TestRepo, subcommand: &str, args: &[&s
             }
         }
     }
+    let record_final_dir = match shell {
+        "nu" => format!(" }} finally {{ $env.PWD | save --force $env.{FINAL_DIR_FILE_ENV} }}"),
+        "fish" => format!(
+            "\nset -l __wt_status $status\nbuiltin pwd > \"${FINAL_DIR_FILE_ENV}\"\nexit $__wt_status"
+        ),
+        "powershell" | "pwsh" => format!(
+            "\n$__wt_status = $LASTEXITCODE\n(Get-Location).Path | Set-Content -LiteralPath $env:{FINAL_DIR_FILE_ENV}\nexit $__wt_status"
+        ),
+        // A subshell `exit` sets the status without bash announcing `exit`.
+        _ => format!(
+            "\n__wt_status=$?\nbuiltin pwd > \"${FINAL_DIR_FILE_ENV}\"\n( exit $__wt_status )"
+        ),
+    };
+    script.push_str(&record_final_dir);
     script.push('\n');
 
     // Merge stderr to stdout to simulate real terminal behavior
@@ -297,8 +299,6 @@ fn build_shell_script(shell: &str, repo: &TestRepo, subcommand: &str, args: &[&s
     match shell {
         "fish" => {
             // Fish uses begin...end for grouping
-            // Note: This exposes a Fish wrapper buffering bug where child output appears out of order
-            // (see templates/fish.fish - psub causes buffering). Tests document current behavior.
             format!("begin\n{}\nend 2>&1", script)
         }
         "nu" => {
@@ -317,12 +317,15 @@ fn build_shell_script(shell: &str, repo: &TestRepo, subcommand: &str, args: &[&s
             // PowerShell: run script directly, redirect stderr to stdout for the wt call
             // The & { } wrapper was causing output to be lost in ConPTY.
             // Instead, we run the script directly - stderr naturally appears in the PTY.
-            // Exit with LASTEXITCODE to propagate the wt function's exit code to the calling process.
-            format!("{}\nexit $LASTEXITCODE", script)
+            // The script ends by exiting with the wt function's exit code.
+            script
         }
         _ => {
-            // zsh uses parentheses for subshell grouping
-            format!("( {} ) 2>&1", script)
+            // zsh, like bash, runs in the shell itself: a `( … )` subshell
+            // turns job control off, so a background job the wrapper started
+            // would never announce itself and the job-control tests couldn't
+            // catch the leak.
+            format!("exec 2>&1\n{}", script)
         }
     }
 }
@@ -351,11 +354,11 @@ fn build_shell_script(shell: &str, repo: &TestRepo, subcommand: &str, args: &[&s
 /// // The output will show: "Allow? [y/N] y"
 /// ```
 #[cfg(test)]
-fn exec_in_pty_interactive(
+fn exec_in_pty_interactive<K: AsRef<std::ffi::OsStr>, V: AsRef<std::ffi::OsStr>>(
     shell: &str,
     script: &str,
     working_dir: &std::path::Path,
-    env_vars: &[(&str, &str)],
+    env_vars: &[(K, V)],
     inputs: &[&str],
 ) -> (String, i32) {
     exec_in_pty_shell(shell, script, working_dir, env_vars, inputs, true)
@@ -373,11 +376,11 @@ fn exec_in_pty_interactive(
 /// that don't assert on job-control output. Tests that *do* (e.g.
 /// `test_zsh_no_job_control`) pass `interactive = true`.
 #[cfg(test)]
-fn exec_in_pty_shell(
+fn exec_in_pty_shell<K: AsRef<std::ffi::OsStr>, V: AsRef<std::ffi::OsStr>>(
     shell: &str,
     script: &str,
     working_dir: &std::path::Path,
-    env_vars: &[(&str, &str)],
+    env_vars: &[(K, V)],
     inputs: &[&str],
     interactive: bool,
 ) -> (String, i32) {
@@ -394,65 +397,30 @@ fn exec_in_pty_shell(
     cmd.env("USER", "testuser");
     cmd.env("SHELL", shell_binary);
 
-    // Interactive shells (`-i`) enable job control, so tests can catch
-    // job-control message leaks like "[1] 12345" and "[1]+ Done". Callers that
-    // don't assert on job control pass `interactive = false` to skip `-i` and
-    // avoid the startup job-control wedge (see `exec_in_pty_shell`).
-    match shell {
-        "zsh" => {
-            // Isolate from user rc files
-            cmd.env("ZDOTDIR", "/dev/null");
-            if interactive {
-                cmd.arg("-i");
-            }
-            cmd.arg("--no-rcs");
-            cmd.arg("-o");
-            cmd.arg("NO_GLOBAL_RCS");
-            cmd.arg("-o");
-            cmd.arg("NO_RCS");
-            cmd.arg("-c");
-            cmd.arg(script);
+    if shell == "zsh" {
+        cmd.env("ZDOTDIR", "/dev/null");
+    }
+    cmd.args(crate::common::shell_no_rc_args(shell));
+    if matches!(shell, "powershell" | "pwsh") {
+        // PowerShell: write script to temp file and execute via -File
+        // Using -Command with long scripts can cause issues with ConPTY
+        let temp_dir = std::env::temp_dir();
+        let script_path = temp_dir.join(format!("wt_test_{}.ps1", std::process::id()));
+        std::fs::write(&script_path, script).expect("Failed to write temp script");
+        cmd.arg("-ExecutionPolicy");
+        cmd.arg("Bypass");
+        cmd.arg("-File");
+        cmd.arg(script_path.to_string_lossy().to_string());
+    } else {
+        // Interactive shells (`-i`) enable job control, so tests can catch
+        // job-control message leaks like "[1] 12345" and "[1]+ Done". Callers
+        // that don't assert on job control pass `interactive = false` to skip
+        // `-i` and avoid the startup job-control wedge (see above).
+        if interactive && matches!(shell, "bash" | "zsh") {
+            cmd.arg("-i");
         }
-        "bash" => {
-            // Isolate from user rc/profile files, mirroring the zsh arm and
-            // `exec_bash_truly_interactive`. A no-op for non-interactive
-            // `bash -c`, but it keeps interactive (`-i`) startup from sourcing
-            // the host's ~/.bashrc and leaking host-specific output.
-            cmd.arg("--norc");
-            cmd.arg("--noprofile");
-            if interactive {
-                cmd.arg("-i");
-            }
-            cmd.arg("-c");
-            cmd.arg(script);
-        }
-        "powershell" | "pwsh" => {
-            // PowerShell: write script to temp file and execute via -File
-            // Using -Command with long scripts can cause issues with ConPTY
-            let temp_dir = std::env::temp_dir();
-            let script_path = temp_dir.join(format!("wt_test_{}.ps1", std::process::id()));
-            std::fs::write(&script_path, script).expect("Failed to write temp script");
-            cmd.arg("-NoProfile");
-            cmd.arg("-ExecutionPolicy");
-            cmd.arg("Bypass");
-            cmd.arg("-File");
-            cmd.arg(script_path.to_string_lossy().to_string());
-        }
-        "nu" => {
-            // Nushell: isolate from user config
-            cmd.arg("--no-config-file");
-            cmd.arg("-c");
-            cmd.arg(script);
-        }
-        "fish" => {
-            cmd.arg("--no-config");
-            cmd.arg("-c");
-            cmd.arg(script);
-        }
-        _ => {
-            cmd.arg("-c");
-            cmd.arg(script);
-        }
+        cmd.arg("-c");
+        cmd.arg(script);
     }
     cmd.cwd(working_dir);
 
@@ -500,12 +468,12 @@ fn exec_in_pty_shell(
 /// `success_marker` is a substring the command is expected to print; the helper
 /// polls for it to know the command finished, instead of sleeping a fixed guess.
 #[cfg(all(test, unix))]
-fn exec_bash_truly_interactive(
+fn exec_bash_truly_interactive<K: AsRef<std::ffi::OsStr>, V: AsRef<std::ffi::OsStr>>(
     setup_script: &str,
     final_cmd: &str,
     success_marker: &str,
     working_dir: &std::path::Path,
-    env_vars: &[(&str, &str)],
+    env_vars: &[(K, V)],
 ) -> (String, i32) {
     use portable_pty::CommandBuilder;
     use std::io::{Read, Write};
@@ -524,8 +492,7 @@ fn exec_bash_truly_interactive(
     // (portable_pty's CommandBuilder can have issues with flag parsing)
     let mut cmd = CommandBuilder::new("env");
     cmd.arg("bash");
-    cmd.arg("--norc");
-    cmd.arg("--noprofile");
+    cmd.args(crate::common::shell_no_rc_args("bash"));
     cmd.arg("-i");
 
     // Isolated environment (env_clear, HOME, PATH, determinism baselines, coverage)
@@ -719,45 +686,49 @@ fn exec_through_wrapper_with_env(
 ) -> ShellOutput {
     let script = build_shell_script(shell, repo, subcommand, args);
 
-    let config_path = repo.test_config_path().to_string_lossy().to_string();
-    let approvals_path = repo.test_approvals_path().to_string_lossy().to_string();
+    let final_dir_dir = worktrunk::testing::tempdir().unwrap();
+    let final_dir_file = final_dir_dir.path().join("final-dir");
+    let final_dir_file_str = final_dir_file.to_string_lossy().to_string();
 
-    let mut env_vars = build_test_env_vars(&config_path, &approvals_path);
+    let mut env_vars = build_test_env_vars(repo);
+    env_vars.push((FINAL_DIR_FILE_ENV.to_string(), final_dir_file_str));
     // Add extra env vars (these can override defaults if needed)
-    env_vars.extend(extra_env.iter().copied());
+    env_vars.extend(
+        extra_env
+            .iter()
+            .map(|&(key, value)| (key.to_string(), value.to_string())),
+    );
 
     let (combined, exit_code) =
         exec_in_pty_interactive(shell, &script, working_dir, &env_vars, inputs);
 
+    // `pwd` and PowerShell's Set-Content end the path with a line ending.
+    let final_dir = std::fs::read_to_string(&final_dir_file).ok().map(|dir| {
+        std::path::PathBuf::from(
+            dir.trim_start_matches('\u{feff}')
+                .trim_end_matches(['\r', '\n']),
+        )
+    });
+
     ShellOutput {
         combined,
         exit_code,
+        final_dir,
     }
 }
 
 /// Build the per-test half of a shell-wrapper PTY environment.
 ///
 /// The determinism baselines come from [`crate::common::configure_pty_command`],
-/// which `exec_in_pty_shell` applies first; these are what it can't supply —
-/// the paths pointing wt at this test's fixture, a git identity for the
-/// commits the scripts make, and a `TERM` with real terminfo. The caller must
-/// keep both path strings alive for the duration of the returned Vec's use.
+/// which `exec_in_pty_shell` applies first; [`TestRepo::test_env_vars`] adds
+/// what it can't supply — the fixture's `HOME`, `XDG_CONFIG_HOME` and config
+/// paths, and a git identity for the commits the scripts make. On top goes a
+/// `TERM` with real terminfo.
 #[cfg(test)]
-fn build_test_env_vars<'a>(
-    config_path: &'a str,
-    approvals_path: &'a str,
-) -> Vec<(&'a str, &'a str)> {
-    vec![
-        ("WORKTRUNK_CONFIG_PATH", config_path),
-        ("WORKTRUNK_APPROVALS_PATH", approvals_path),
-        ("TERM", "xterm"),
-        ("GIT_AUTHOR_NAME", "Test User"),
-        ("GIT_AUTHOR_EMAIL", "test@example.com"),
-        ("GIT_COMMITTER_NAME", "Test User"),
-        ("GIT_COMMITTER_EMAIL", "test@example.com"),
-        ("GIT_AUTHOR_DATE", "2025-01-01T00:00:00Z"),
-        ("GIT_COMMITTER_DATE", "2025-01-01T00:00:00Z"),
-    ]
+fn build_test_env_vars(repo: &TestRepo) -> Vec<(String, String)> {
+    let mut vars = repo.test_env_vars();
+    vars.push(("TERM".to_string(), "xterm".to_string()));
+    vars
 }
 
 // =============================================================================
@@ -819,6 +790,35 @@ mod unix_tests {
         assert_eq!(fs::read_dir(temporary).unwrap().count(), 0);
     }
 
+    /// A failed `mktemp` stops the wrapper before it runs wt with no cd file.
+    #[rstest]
+    #[case("bash", "mktemp() { return 1; }")]
+    #[case("zsh", "mktemp() { return 1; }")]
+    #[case("fish", "function mktemp; return 1; end")]
+    fn wrapper_stops_when_mktemp_fails(
+        repo: TestRepo,
+        #[case] shell: &str,
+        #[case] failing_mktemp: &str,
+    ) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let marker = repo.root_path().join("child-ran");
+        let child = repo.root_path().join("child");
+        fs::write(&child, "#!/bin/sh\n: > \"$WORKTRUNK_TEST_MARKER\"\n").unwrap();
+        fs::set_permissions(&child, fs::Permissions::from_mode(0o755)).unwrap();
+        let script = format!("{}\n{failing_mktemp}\nwt\n", generate_wrapper(&repo, shell));
+        let mut command = Command::new(shell);
+        repo.configure_wt_cmd(&mut command);
+        let output = command
+            .args(["-c", &script])
+            .env("WORKTRUNK_BIN", &child)
+            .env("WORKTRUNK_TEST_MARKER", &marker)
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{output:?}");
+        assert!(!marker.exists(), "wt ran without a cd file: {output:?}");
+    }
+
     // ========================================================================
     // Cross-Shell Error Handling Tests
     // ========================================================================
@@ -855,12 +855,13 @@ mod unix_tests {
         let output = exec_through_wrapper(shell, &repo, "switch", &["--create", "existing"]);
 
         // Shell-agnostic assertions: these must be true for ALL shells
+        // An existing branch is invalid input, which exits 2.
         assert_eq!(
-            output.exit_code, 1,
-            "{}: Command should fail with exit code 1",
+            output.exit_code, 2,
+            "{}: Command should fail with exit code 2",
             shell
         );
-        output.assert_no_directive_leaks();
+        output.assert_final_dir(repo.root_path());
         assert!(
             output.combined.contains("already exists"),
             "{}: Error message should mention 'already exists'.\nOutput:\n{}",
@@ -920,8 +921,8 @@ mod unix_tests {
         );
 
         assert_eq!(
-            output.exit_code, 1,
-            "failure should propagate as exit 1.\nOutput:\n{}",
+            output.exit_code, 2,
+            "failure should propagate as exit 2.\nOutput:\n{}",
             output.combined
         );
         assert!(
@@ -994,7 +995,7 @@ mod unix_tests {
             "wrapper tried to introduce an implicit POSIX shell.\nOutput:\n{}",
             output.combined
         );
-        output.assert_no_directive_leaks();
+        output.assert_final_dir(&sibling_worktree(&repo, "nu-exec-no-sh"));
     }
 
     #[rstest]
@@ -1008,7 +1009,10 @@ mod unix_tests {
 
         // Shell-agnostic assertions
         assert_eq!(output.exit_code, 0, "{}: Command should succeed", shell);
-        output.assert_no_directive_leaks();
+        output.assert_final_dir(&sibling_worktree(
+            &repo,
+            "feature-with-dashes_and_underscores",
+        ));
         output.assert_no_job_control_messages();
 
         assert!(
@@ -1057,10 +1061,8 @@ mod unix_tests {
         script.push_str("let out = (wt config show)\n");
         script.push_str("print $\"WRAPPER_STDOUT_EMPTY:($out | is-empty)\"\n");
 
-        let config_path = repo.test_config_path().to_string_lossy().to_string();
-        let approvals_path = repo.test_approvals_path().to_string_lossy().to_string();
-        let mut env_vars = build_test_env_vars(&config_path, &approvals_path);
-        env_vars.push(("TMPDIR", &tmp_path));
+        let mut env_vars = build_test_env_vars(&repo);
+        env_vars.push(("TMPDIR".to_string(), tmp_path));
 
         let (combined, exit_code) =
             exec_in_pty_interactive("nu", &script, repo.root_path(), &env_vars, &[]);
@@ -1099,9 +1101,7 @@ mod unix_tests {
         script.push_str("let out = (wt config show)\n");
         script.push_str("print $\"WRAPPER_STDOUT_ALIASED:($out | str contains ALIASED)\"\n");
 
-        let config_path = repo.test_config_path().to_string_lossy().to_string();
-        let approvals_path = repo.test_approvals_path().to_string_lossy().to_string();
-        let env_vars = build_test_env_vars(&config_path, &approvals_path);
+        let env_vars = build_test_env_vars(&repo);
         let (combined, exit_code) =
             exec_in_pty_interactive("nu", &script, repo.root_path(), &env_vars, &[]);
 
@@ -1128,9 +1128,7 @@ mod unix_tests {
              print $\"PIPELINE_CAPTURED:(not ($out | is-empty))\"\n",
         );
 
-        let config_path = repo.test_config_path().to_string_lossy().to_string();
-        let approvals_path = repo.test_approvals_path().to_string_lossy().to_string();
-        let env_vars = build_test_env_vars(&config_path, &approvals_path);
+        let env_vars = build_test_env_vars(&repo);
         let (combined, exit_code) =
             exec_in_pty_interactive("nu", &script, repo.root_path(), &env_vars, &[]);
 
@@ -1189,7 +1187,7 @@ mod unix_tests {
             "{}: Command should succeed\nOutput:\n{}",
             shell, output.combined
         );
-        output.assert_no_directive_leaks();
+        output.assert_final_dir(&sibling_worktree(&repo, "test-exec"));
 
         assert!(
             output.combined.contains("EXEC_STDOUT_TTY:true"),
@@ -1241,7 +1239,7 @@ mod unix_tests {
             "{}: Should propagate execute command's exit code (42), not wt's (0)",
             shell
         );
-        output.assert_no_directive_leaks();
+        output.assert_final_dir(&sibling_worktree(&repo, "test-exit-code"));
 
         // Should still show wt's success message (worktree was created)
         assert!(
@@ -1281,10 +1279,8 @@ mod unix_tests {
         );
         script.push_str("print $\"WT_EXIT:($code)\"\n");
 
-        let config_path = repo.test_config_path().to_string_lossy().to_string();
-        let approvals_path = repo.test_approvals_path().to_string_lossy().to_string();
-        let mut env_vars = build_test_env_vars(&config_path, &approvals_path);
-        env_vars.push(("TMPDIR", &tmp_path));
+        let mut env_vars = build_test_env_vars(&repo);
+        env_vars.push(("TMPDIR".to_string(), tmp_path));
 
         let (combined, _) =
             exec_in_pty_interactive("nu", &script, repo.root_path(), &env_vars, &[]);
@@ -1325,11 +1321,11 @@ mod unix_tests {
             "$env.WORKTRUNK_BIN = {}\nwt config show\n",
             nushell_quote(&executable.to_string_lossy()),
         ));
-        let config_path = repo.test_config_path().to_string_lossy().to_string();
-        let approvals_path = repo.test_approvals_path().to_string_lossy().to_string();
-        let tmp_path = tmp.path().to_string_lossy().to_string();
-        let mut env_vars = build_test_env_vars(&config_path, &approvals_path);
-        env_vars.push(("TMPDIR", &tmp_path));
+        let mut env_vars = build_test_env_vars(&repo);
+        env_vars.push((
+            "TMPDIR".to_string(),
+            tmp.path().to_string_lossy().to_string(),
+        ));
         let (combined, exit_code) =
             exec_in_pty_interactive("nu", &script, repo.root_path(), &env_vars, &[]);
         assert_ne!(exit_code, 0, "invalid directive should fail: {combined}");
@@ -1352,9 +1348,7 @@ mod unix_tests {
             nushell_quote(&target.to_string_lossy()),
         ));
 
-        let config_path = repo.test_config_path().to_string_lossy().to_string();
-        let approvals_path = repo.test_approvals_path().to_string_lossy().to_string();
-        let env_vars = build_test_env_vars(&config_path, &approvals_path);
+        let env_vars = build_test_env_vars(&repo);
         let (combined, exit_code) =
             exec_in_pty_interactive("nu", &script, repo.root_path(), &env_vars, &[]);
 
@@ -1394,10 +1388,8 @@ mod unix_tests {
             ));
         }
 
-        let config_path = repo.test_config_path().to_string_lossy().to_string();
-        let approvals_path = repo.test_approvals_path().to_string_lossy().to_string();
-        let mut env_vars = build_test_env_vars(&config_path, &approvals_path);
-        env_vars.push(("TMPDIR", &tmp_path));
+        let mut env_vars = build_test_env_vars(&repo);
+        env_vars.push(("TMPDIR".to_string(), tmp_path));
         let (combined, exit_code) =
             exec_in_pty_interactive("nu", &script, repo.root_path(), &env_vars, &[]);
 
@@ -1455,7 +1447,7 @@ approved-commands = [
         let output = exec_through_wrapper(shell, &repo, "switch", &["--create", "feature-hooks"]);
 
         assert_eq!(output.exit_code, 0, "{}: Command should succeed", shell);
-        output.assert_no_directive_leaks();
+        output.assert_final_dir(&sibling_worktree(&repo, "feature-hooks"));
 
         // Shell-specific snapshot - output ordering varies due to PTY buffering
         shell_wrapper_settings().bind(|| {
@@ -1507,7 +1499,7 @@ approved-commands = [
             exec_through_wrapper_from(shell, &repo, "merge", &["main", "--yes"], &feature_wt);
 
         assert_eq!(output.exit_code, 0, "{}: Merge should succeed", shell);
-        output.assert_no_directive_leaks();
+        output.assert_final_dir(repo.root_path());
 
         // Shell-specific snapshot - output ordering varies due to PTY buffering
         shell_wrapper_settings().bind(|| {
@@ -1565,7 +1557,7 @@ approved-commands = [
         let output =
             exec_through_wrapper_from(shell, &repo, "merge", &["main", "--yes"], &feature_wt);
 
-        output.assert_no_directive_leaks();
+        output.assert_final_dir(&feature_wt);
 
         // Shell-specific snapshot - output ordering varies due to PTY buffering
         shell_wrapper_settings().bind(|| {
@@ -1634,7 +1626,7 @@ approved-commands = [
             exec_through_wrapper_from(shell, &repo, "merge", &["main", "--yes"], &feature_wt);
 
         assert_eq!(output.exit_code, 0, "{}: Merge should succeed", shell);
-        output.assert_no_directive_leaks();
+        output.assert_final_dir(repo.root_path());
 
         // Verify output shows proper temporal ordering:
         // header1 → all check1 output (interleaved stdout/stderr) → header2 → all check2 output
@@ -1653,9 +1645,8 @@ approved-commands = [
     // ========================================================================
 
     #[rstest]
-    fn test_switch_with_post_start_command_no_directive_leak(repo: TestRepo) {
-        // Configure a post-start command in the project config (this is where the bug manifests)
-        // The println! in handle_post_start_commands causes directive leaks
+    fn test_switch_with_post_start_command_changes_directory(repo: TestRepo) {
+        // A post-start hook prints while the wrapper waits to apply the cd
         let config_dir = repo.root_path().join(".config");
         fs::create_dir_all(&config_dir).unwrap();
         fs::write(
@@ -1676,10 +1667,8 @@ approved-commands = ["echo 'test command executed'"]
         let output =
             exec_through_wrapper("bash", &repo, "switch", &["--create", "feature-with-hooks"]);
 
-        // The critical assertion: directives must never appear in user-facing output
-        // This is where the bug occurs - "🔄 Starting (background):" is printed with println!
-        // which causes it to concatenate with the directive
-        output.assert_no_directive_leaks();
+        // Post-start hook output must not stop the wrapper from applying the cd
+        output.assert_final_dir(&sibling_worktree(&repo, "feature-with-hooks"));
         output.assert_no_job_control_messages();
 
         output.assert_success();
@@ -1707,8 +1696,8 @@ approved-commands = ["echo 'test command executed'"]
             ],
         );
 
-        // No directives should leak
-        output.assert_no_directive_leaks();
+        // The wrapper should cd into the new worktree
+        output.assert_final_dir(&sibling_worktree(&repo, "test-exec"));
         output.assert_success();
 
         // The executed command output should appear
@@ -1817,8 +1806,8 @@ approved-commands = ["echo 'background task'"]
 
         let output = exec_through_wrapper("bash", &repo, "switch", &["--create", "feature-bg"]);
 
-        // No directives should leak
-        output.assert_no_directive_leaks();
+        // The wrapper should cd into the new worktree
+        output.assert_final_dir(&sibling_worktree(&repo, "feature-bg"));
 
         output.assert_success();
 
@@ -1862,8 +1851,8 @@ approved-commands = ["echo 'fish background task'"]
 
         let output = exec_through_wrapper("fish", &repo, "switch", &["--create", "fish-bg"]);
 
-        // No directives should leak
-        output.assert_no_directive_leaks();
+        // The wrapper should cd into the new worktree
+        output.assert_final_dir(&sibling_worktree(&repo, "fish-bg"));
 
         output.assert_success();
 
@@ -1893,8 +1882,8 @@ approved-commands = ["echo 'fish background task'"]
             ],
         );
 
-        // No directives should leak
-        output.assert_no_directive_leaks();
+        // The wrapper should cd into the new worktree
+        output.assert_final_dir(&sibling_worktree(&repo, "fish-multiline"));
 
         output.assert_success();
 
@@ -1913,8 +1902,8 @@ approved-commands = ["echo 'fish background task'"]
         // This verifies Fish's `test -n "$chunk"` check works correctly
         let output = exec_through_wrapper("fish", &repo, "switch", &["--create", "fish-minimal"]);
 
-        // No directives should leak even with minimal output
-        output.assert_no_directive_leaks();
+        // The wrapper should cd into the new worktree even with minimal output
+        output.assert_final_dir(&sibling_worktree(&repo, "fish-minimal"));
 
         output.assert_success();
 
@@ -1936,14 +1925,10 @@ approved-commands = ["echo 'fish background task'"]
     /// `--source` belongs to wt or to a command wt runs, as in
     /// `wt step tether -- preview --source page.html`, and reaches it unchanged.
     #[rstest]
-    #[case("bash", &["--norc", "--noprofile"])]
-    #[case("zsh", &["-f"])]
-    #[case("fish", &["--no-config"])]
-    fn test_source_flag_only_as_first_argument(
-        #[case] shell: &str,
-        #[case] isolation: &[&str],
-        repo: TestRepo,
-    ) {
+    #[case("bash")]
+    #[case("zsh")]
+    #[case("fish")]
+    fn test_source_flag_only_as_first_argument(#[case] shell: &str, repo: TestRepo) {
         use std::os::unix::fs::PermissionsExt;
 
         // Each stub prints its name and the arguments it received.
@@ -1958,23 +1943,17 @@ approved-commands = ["echo 'fish background task'"]
             .unwrap();
             fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
         }
-        let path = std::env::join_paths(
-            std::iter::once(stub_dir)
-                .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
-        )
-        .unwrap();
-
         let script = format!(
             "{}\nwt step tether -- preview --source page.html\nwt --source list --source\n",
             generate_wrapper(&repo, shell)
         );
         let mut command = Command::new(shell);
         repo.configure_wt_cmd(&mut command);
+        crate::common::prepend_path(&mut command, &stub_dir);
         let output = command
-            .args(isolation)
+            .args(crate::common::shell_no_rc_args(shell))
             .args(["-c", &script])
             .env("WORKTRUNK_BIN", &wt_stub)
-            .env("PATH", path)
             .output()
             .unwrap();
 
@@ -2016,11 +1995,10 @@ cargo [run] [--bin] [wt] [--quiet] [--] [list] [--source]
         )
         .unwrap();
         fs::set_permissions(&stub_cargo, fs::Permissions::from_mode(0o755)).unwrap();
-        let stub_path = format!(
-            "{}:{}",
-            stub_dir.display(),
-            env::var("PATH").unwrap_or_default()
-        );
+        let stub_path =
+            crate::common::path_with_first(&stub_dir, std::env::var_os("PATH").as_deref())
+                .to_string_lossy()
+                .into_owned();
 
         // Fish startup configuration can prepend PATH and displace the cargo
         // stub. Shell tests must bypass it, just as bash bypasses ~/.bashrc.
@@ -2063,34 +2041,12 @@ cargo [run] [--bin] [wt] [--quiet] [--] [list] [--source]
             _ => format!("( {} ) 2>&1", script),
         };
 
-        let config_path = repo.test_config_path().to_string_lossy().to_string();
-        let approvals_path = repo.test_approvals_path().to_string_lossy().to_string();
-        let stub_marker_path = stub_marker.to_string_lossy().to_string();
-        let fixture_home = repo.home_path().to_string_lossy().to_string();
-        let xdg_config = repo
-            .home_path()
-            .join(".config")
-            .to_string_lossy()
-            .to_string();
-        let env_vars: Vec<(&str, &str)> = vec![
-            ("HOME", &fixture_home),
-            ("XDG_CONFIG_HOME", &xdg_config),
-            ("PATH", &stub_path),
-            ("WORKTRUNK_TEST_CARGO_STUB_MARKER", &stub_marker_path),
-            ("CLICOLOR_FORCE", "1"),
-            ("WORKTRUNK_CONFIG_PATH", &config_path),
-            ("WORKTRUNK_APPROVALS_PATH", &approvals_path),
-            ("TERM", "xterm"),
-            ("GIT_AUTHOR_NAME", "Test User"),
-            ("GIT_AUTHOR_EMAIL", "test@example.com"),
-            ("GIT_COMMITTER_NAME", "Test User"),
-            ("GIT_COMMITTER_EMAIL", "test@example.com"),
-            ("GIT_AUTHOR_DATE", "2025-01-01T00:00:00Z"),
-            ("GIT_COMMITTER_DATE", "2025-01-01T00:00:00Z"),
-            ("LANG", "C"),
-            ("LC_ALL", "C"),
-            ("WORKTRUNK_TEST_EPOCH", "1735776000"),
-        ];
+        let mut env_vars = build_test_env_vars(&repo);
+        env_vars.push(("PATH".to_string(), stub_path));
+        env_vars.push((
+            "WORKTRUNK_TEST_CARGO_STUB_MARKER".to_string(),
+            stub_marker.to_string_lossy().to_string(),
+        ));
 
         // Run non-interactively: this test only checks that the `--source`
         // branch forwards wt's error, never job-control output. Skipping `-i`
@@ -2106,6 +2062,7 @@ cargo [run] [--bin] [wt] [--quiet] [--] [list] [--source]
         let output = ShellOutput {
             combined,
             exit_code,
+            final_dir: None,
         };
 
         assert!(
@@ -2148,8 +2105,12 @@ cargo [run] [--bin] [wt] [--quiet] [--] [list] [--source]
     // don't leak into user output. Zsh suppresses these with NO_MONITOR,
     // bash shows them at the next prompt (less intrusive).
 
-    /// Test that zsh doesn't show job control notifications inline
-    /// The NO_MONITOR option should suppress [1] 12345 and [1] + done messages
+    /// Test that zsh doesn't show job control notifications inline.
+    ///
+    /// The script runs in an interactive zsh with job control on (not a
+    /// subshell, which turns it off), so a job the wrapper put in the
+    /// background would print `[1] 12345` and `[1]  + done`. The post-start hook
+    /// runs detached from wt, not as a shell job.
     #[rstest]
     fn test_zsh_no_job_control_notifications(repo: TestRepo) {
         // Configure a post-start command that will trigger background job
@@ -2173,7 +2134,7 @@ approved-commands = ["echo 'background job'"]
         let output = exec_through_wrapper("zsh", &repo, "switch", &["--create", "zsh-job-test"]);
 
         output.assert_success();
-        output.assert_no_directive_leaks();
+        output.assert_final_dir(&sibling_worktree(&repo, "zsh-job-test"));
 
         // Critical: zsh should NOT show job control notifications
         // These patterns indicate job control messages leaked through
@@ -2222,18 +2183,7 @@ approved-commands = ["echo 'bash background'"]
         let mut setup_script = String::new();
         append_wrapper_setup(&mut setup_script, "bash", &repo);
 
-        let config_path = repo.test_config_path().to_string_lossy().to_string();
-        let approvals_path = repo.test_approvals_path().to_string_lossy().to_string();
-        let env_vars: Vec<(&str, &str)> = vec![
-            ("CLICOLOR_FORCE", "1"),
-            ("WORKTRUNK_CONFIG_PATH", &config_path),
-            ("WORKTRUNK_APPROVALS_PATH", &approvals_path),
-            ("TERM", "xterm"),
-            ("GIT_AUTHOR_NAME", "Test User"),
-            ("GIT_AUTHOR_EMAIL", "test@example.com"),
-            ("GIT_COMMITTER_NAME", "Test User"),
-            ("GIT_COMMITTER_EMAIL", "test@example.com"),
-        ];
+        let env_vars = build_test_env_vars(&repo);
 
         // Run wt at the prompt (where job notifications appear)
         let (output, exit_code) = exec_bash_truly_interactive(
@@ -2295,13 +2245,7 @@ approved-commands = ["echo 'bash background'"]
         ));
 
         let final_script = format!("( {} ) 2>&1", script);
-        let config_path = repo.test_config_path().to_string_lossy().to_string();
-        let approvals_path = repo.test_approvals_path().to_string_lossy().to_string();
-        let env_vars: Vec<(&str, &str)> = vec![
-            ("WORKTRUNK_CONFIG_PATH", &config_path),
-            ("WORKTRUNK_APPROVALS_PATH", &approvals_path),
-            ("TERM", "xterm"),
-        ];
+        let env_vars = build_test_env_vars(&repo);
 
         let (_combined, exit_code) =
             exec_in_pty_interactive("bash", &final_script, repo.root_path(), &env_vars, &[]);
@@ -2318,10 +2262,26 @@ approved-commands = ["echo 'bash background'"]
         );
     }
 
-    /// Test that fish completions are properly registered
+    /// Test that the completion file `wt config shell install fish` writes
+    /// completes `wt` subcommands in fish alongside the wrapper.
     #[rstest]
     fn test_fish_completions_registered(repo: TestRepo) {
-        let completions_script = generate_completions(&repo, "fish");
+        let temp_home = crate::common::temp_home();
+        let mut install = crate::common::wt_command();
+        repo.configure_wt_cmd(&mut install);
+        crate::common::set_temp_home_env(&mut install, temp_home.path());
+        let install_output = install
+            .args(["config", "shell", "install", "fish", "--yes"])
+            .current_dir(repo.root_path())
+            .output()
+            .unwrap();
+        assert!(
+            install_output.status.success(),
+            "install failed: {}",
+            String::from_utf8_lossy(&install_output.stderr)
+        );
+        let completions_script =
+            fs::read_to_string(temp_home.path().join(".config/fish/completions/wt.fish")).unwrap();
 
         // Use a marker file to avoid PTY output race conditions.
         // PTY buffer flushing is unreliable on CI, so we write to a file and poll for it.
@@ -2335,24 +2295,14 @@ approved-commands = ["echo 'bash background'"]
         script.push_str(&completions_script);
         script.push_str(&format!(
             r#"
-            # Check if wt completions are registered and write result to marker file
-            if complete -c wt 2>/dev/null | grep -q .
-                echo "__COMPLETION_REGISTERED__" > {}
-            else
-                echo "__NO_COMPLETION__" > {}
-            end
+            # Ask fish for completions and write them to the marker file
+            echo "__COMPLETIONS__" (complete -C 'wt swi') > {}
             "#,
-            marker_quoted, marker_quoted,
+            marker_quoted,
         ));
 
         let final_script = format!("begin\n{}\nend 2>&1", script);
-        let config_path = repo.test_config_path().to_string_lossy().to_string();
-        let approvals_path = repo.test_approvals_path().to_string_lossy().to_string();
-        let env_vars: Vec<(&str, &str)> = vec![
-            ("WORKTRUNK_CONFIG_PATH", &config_path),
-            ("WORKTRUNK_APPROVALS_PATH", &approvals_path),
-            ("TERM", "xterm"),
-        ];
+        let env_vars = build_test_env_vars(&repo);
 
         let (_combined, exit_code) =
             exec_in_pty_interactive("fish", &final_script, repo.root_path(), &env_vars, &[]);
@@ -2363,8 +2313,8 @@ approved-commands = ["echo 'bash background'"]
         wait_for_file_content(&marker_file);
         let result = std::fs::read_to_string(&marker_file).unwrap();
         assert!(
-            result.contains("__COMPLETION_REGISTERED__"),
-            "Fish completions should be registered after sourcing wrapper.\nMarker file content:\n{}",
+            result.contains("switch"),
+            "Fish should complete `wt swi` to `switch`.\nMarker file content:\n{}",
             result
         );
     }
@@ -2407,14 +2357,7 @@ approved-commands = ["echo 'bash background'"]
         );
 
         let final_script = format!("( {} ) 2>&1", script);
-        let config_path = repo.test_config_path().to_string_lossy().to_string();
-        let approvals_path = repo.test_approvals_path().to_string_lossy().to_string();
-        let env_vars: Vec<(&str, &str)> = vec![
-            ("WORKTRUNK_CONFIG_PATH", &config_path),
-            ("WORKTRUNK_APPROVALS_PATH", &approvals_path),
-            ("TERM", "xterm"),
-            ("ZDOTDIR", "/dev/null"),
-        ];
+        let env_vars = build_test_env_vars(&repo);
 
         let (_combined, exit_code) =
             exec_in_pty_interactive("zsh", &final_script, repo.root_path(), &env_vars, &[]);
@@ -2488,9 +2431,7 @@ approved-commands = ["echo 'bash background'"]
             _ => format!("( {} ) 2>&1", script),
         };
 
-        let config_path = repo.test_config_path().to_string_lossy().to_string();
-        let approvals_path = repo.test_approvals_path().to_string_lossy().to_string();
-        let env_vars = build_test_env_vars(&config_path, &approvals_path);
+        let env_vars = build_test_env_vars(&repo);
 
         let (combined, exit_code) =
             exec_in_pty_interactive(shell, &final_script, repo.root_path(), &env_vars, &[]);
@@ -2498,6 +2439,7 @@ approved-commands = ["echo 'bash background'"]
         let output = ShellOutput {
             combined,
             exit_code,
+            final_dir: None,
         };
 
         assert_eq!(
@@ -2505,7 +2447,6 @@ approved-commands = ["echo 'bash background'"]
             "{}: Command should succeed with WORKTRUNK_BIN fallback",
             shell
         );
-        output.assert_no_directive_leaks();
 
         assert!(
             output.combined.contains("Created branch") && output.combined.contains("and worktree"),
@@ -2514,11 +2455,24 @@ approved-commands = ["echo 'bash background'"]
             output.combined
         );
 
-        // Verify we actually cd'd to the new worktree
-        assert!(
-            output.combined.contains("fallback-test"),
-            "{}: Should be in the new worktree directory.\nOutput:\n{}",
-            shell,
+        // Verify the shell actually cd'd to the new worktree. The success
+        // message names the branch whether or not the cd happened, so read
+        // the PWD the script echoes after `wt` returns.
+        let pwd = output
+            .combined
+            .lines()
+            .find_map(|line| line.split_once("__PWD__ ").map(|(_, pwd)| pwd))
+            .unwrap_or_else(|| panic!("{shell}: no __PWD__ line.\nOutput:\n{}", output.combined));
+        let repo_name = repo.root_path().file_name().unwrap().to_str().unwrap();
+        let expected = repo
+            .root_path()
+            .parent()
+            .unwrap()
+            .join(format!("{repo_name}.fallback-test"));
+        assert_eq!(
+            canonicalize(std::path::Path::new(pwd.trim())).unwrap(),
+            canonicalize(&expected).unwrap(),
+            "{shell}: Should be in the new worktree directory.\nOutput:\n{}",
             output.combined
         );
     }
@@ -2562,9 +2516,7 @@ approved-commands = ["echo 'bash background'"]
 
         let final_script = format!("begin\n{}\nend 2>&1", script);
 
-        let config_path = repo.test_config_path().to_string_lossy().to_string();
-        let approvals_path = repo.test_approvals_path().to_string_lossy().to_string();
-        let env_vars = build_test_env_vars(&config_path, &approvals_path);
+        let env_vars = build_test_env_vars(&repo);
 
         let (combined, exit_code) =
             exec_in_pty_interactive(shell, &final_script, repo.root_path(), &env_vars, &[]);
@@ -2572,6 +2524,7 @@ approved-commands = ["echo 'bash background'"]
         let output = ShellOutput {
             combined,
             exit_code,
+            final_dir: None,
         };
 
         // PRIMARY CHECK: Verify exit code 127 via marker file (reliable on all platforms)
@@ -2648,9 +2601,7 @@ approved-commands = ["echo 'bash background'"]
 
         let final_script = format!("begin\n{}\nend 2>&1", script);
 
-        let config_path = repo.test_config_path().to_string_lossy().to_string();
-        let approvals_path = repo.test_approvals_path().to_string_lossy().to_string();
-        let env_vars = build_test_env_vars(&config_path, &approvals_path);
+        let env_vars = build_test_env_vars(&repo);
 
         let (combined, exit_code) =
             exec_in_pty_interactive(shell, &final_script, repo.root_path(), &env_vars, &[]);
@@ -3112,7 +3063,7 @@ fi
         let wt_bin_dir = wt_bin.parent().unwrap();
 
         // Generate wrapper without WORKTRUNK_BIN (simulates installed wt)
-        let output = std::process::Command::new(&wt_bin)
+        let output = crate::common::wt_command()
             .args(["config", "shell", "init", "bash"])
             .output()
             .unwrap();
@@ -3185,6 +3136,9 @@ fi
         let pair = crate::common::open_pty();
 
         let mut cmd = crate::common::shell_command("bash", Some(wt_bin_dir));
+        for (key, value) in repo.test_env_vars() {
+            cmd.env(key, value);
+        }
         cmd.arg("-c");
         cmd.arg(&script);
         cmd.cwd(repo.root_path());
@@ -3245,7 +3199,7 @@ fi
         let wt_bin_dir = wt_bin.parent().unwrap();
 
         // Generate wrapper without WORKTRUNK_BIN (simulates installed wt)
-        let output = std::process::Command::new(&wt_bin)
+        let output = crate::common::wt_command()
             .args(["config", "shell", "init", "zsh"])
             .output()
             .unwrap();
@@ -3307,6 +3261,9 @@ fi
         let pair = crate::common::open_pty();
 
         let mut cmd = crate::common::shell_command("zsh", Some(wt_bin_dir));
+        for (key, value) in repo.test_env_vars() {
+            cmd.env(key, value);
+        }
         cmd.arg("-c");
         cmd.arg(&script);
         cmd.cwd(repo.root_path());
@@ -3391,7 +3348,7 @@ fi
     #[test]
     fn test_zsh_completion_subcommands() {
         let wt_bin = wt_bin();
-        let init = std::process::Command::new(&wt_bin)
+        let init = crate::common::wt_command()
             .args(["config", "shell", "init", "zsh"])
             .output()
             .unwrap();
@@ -3418,8 +3375,11 @@ _wt_lazy_complete
         // `-f` skips ~/.zshenv (which typically sources ~/.cargo/env and
         // re-prepends ~/.cargo/bin). `/etc/zshenv` is still read — it can't
         // be bypassed — but doesn't touch PATH in our test environments.
-        let mut cmd = std::process::Command::new("zsh");
-        cmd.args(["-f", "-c"]).arg(&script).env("PATH", &clean_path);
+        let mut cmd = crate::common::command_with_wt_env("zsh");
+        cmd.args(crate::common::shell_no_rc_args("zsh"))
+            .arg("-c")
+            .arg(&script)
+            .env("PATH", &clean_path);
         set_empty_configs(&mut cmd);
         let output = cmd.output().unwrap();
 
@@ -3432,7 +3392,7 @@ _wt_lazy_complete
     #[test]
     fn test_bash_completion_subcommands() {
         let wt_bin = wt_bin();
-        let init = std::process::Command::new(&wt_bin)
+        let init = crate::common::wt_command()
             .args(["config", "shell", "init", "bash"])
             .output()
             .unwrap();
@@ -3451,8 +3411,9 @@ for c in "${{COMPREPLY[@]}}"; do echo "${{c%%	*}}"; done
 
         // `--noprofile --norc` skips ~/.bash_profile, ~/.bashrc, /etc/profile
         // so our clean PATH isn't polluted with ~/.cargo/bin etc.
-        let mut cmd = std::process::Command::new("bash");
-        cmd.args(["--noprofile", "--norc", "-c"])
+        let mut cmd = crate::common::command_with_wt_env("bash");
+        cmd.args(crate::common::shell_no_rc_args("bash"))
+            .arg("-c")
             .arg(&script)
             .env("PATH", &clean_path);
         set_empty_configs(&mut cmd);
@@ -3469,7 +3430,7 @@ for c in "${{COMPREPLY[@]}}"; do echo "${{c%%	*}}"; done
         let wt_bin = wt_bin();
         let (_dir, clean_path) = completion_test_path(&wt_bin);
 
-        let mut cmd = std::process::Command::new(&wt_bin);
+        let mut cmd = crate::common::wt_command();
         cmd.args(["--", "wt", ""])
             .env("COMPLETE", "fish")
             .env("_CLAP_COMPLETE_INDEX", "1")
@@ -3495,7 +3456,7 @@ for c in "${{COMPREPLY[@]}}"; do echo "${{c%%	*}}"; done
         let wt_bin = wt_bin();
         let (_dir, clean_path) = completion_test_path(&wt_bin);
 
-        let mut cmd = std::process::Command::new(&wt_bin);
+        let mut cmd = crate::common::wt_command();
         cmd.args(["--", "wt", ""])
             .env("COMPLETE", "nu")
             .env("PATH", &clean_path);
@@ -3539,7 +3500,7 @@ for c in "${{COMPREPLY[@]}}"; do echo "${{c%%	*}}"; done
         // _CLAP_COMPLETE_INDEX=2 (completing the 3rd word "—" in "wt fake --").
         // The forwarding code should detect "fake" is external, forward to
         // wt-fake, and decrement the index to 1.
-        let output = std::process::Command::new(&wt_bin)
+        let output = crate::common::wt_command()
             .args(["--", "wt", "fake", "--"])
             .env("COMPLETE", "fish")
             .env("_CLAP_COMPLETE_INDEX", "2")
@@ -3578,7 +3539,7 @@ for c in "${{COMPREPLY[@]}}"; do echo "${{c%%	*}}"; done
         .unwrap();
         std::fs::set_permissions(&ext_script, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        let init = std::process::Command::new(&wt_bin)
+        let init = crate::common::wt_command()
             .args(["config", "shell", "init", "bash"])
             .output()
             .unwrap();
@@ -3594,8 +3555,9 @@ for c in "${{COMPREPLY[@]}}"; do echo "${{c%%	*}}"; done
 "#
         );
 
-        let output = std::process::Command::new("bash")
-            .args(["--noprofile", "--norc", "-c"])
+        let output = crate::common::command_with_wt_env("bash")
+            .args(crate::common::shell_no_rc_args("bash"))
+            .arg("-c")
             .arg(&script)
             .env("PATH", &clean_path)
             .output()
@@ -3643,7 +3605,7 @@ for c in "${{COMPREPLY[@]}}"; do echo "${{c%%	*}}"; done
         let redirect_path = redirect_file.display().to_string();
 
         // Generate wrapper script
-        let output = std::process::Command::new(&wt_bin)
+        let output = crate::common::wt_command()
             .args(["config", "shell", "init", shell])
             .output()
             .unwrap();
@@ -3695,6 +3657,9 @@ echo "SCRIPT_COMPLETED"
         let pair = crate::common::open_pty();
 
         let mut cmd = crate::common::shell_command(shell, Some(wt_bin_dir));
+        for (key, value) in repo.test_env_vars() {
+            cmd.env(key, value);
+        }
         cmd.arg("-c");
         cmd.arg(&script);
         cmd.cwd(repo.root_path());
@@ -3726,7 +3691,7 @@ echo "SCRIPT_COMPLETED"
 
         // Verify help content went to the file
         assert!(
-            file_content.contains("Usage:") || file_content.contains("wt"),
+            file_content.contains("Usage:"),
             "{}: Help content should be in the redirect file.\nFile content:\n{}\nTerminal output:\n{}",
             shell,
             file_content,
@@ -3787,7 +3752,7 @@ echo "SCRIPT_COMPLETED"
         }
 
         // Generate wrapper script
-        let output = std::process::Command::new(&wt_bin)
+        let output = crate::common::wt_command()
             .args(["config", "shell", "init", shell])
             .output()
             .unwrap();
@@ -3838,6 +3803,9 @@ echo "SCRIPT_COMPLETED"
         let pair = crate::common::open_pty();
 
         let mut cmd = crate::common::shell_command(shell, Some(wt_bin_dir));
+        for (key, value) in repo.test_env_vars() {
+            cmd.env(key, value);
+        }
         cmd.arg("-c");
         cmd.arg(&script);
         cmd.cwd(repo.root_path());
@@ -3892,7 +3860,7 @@ mod windows_tests {
     // redirected. This is a known Windows limitation documented in:
     // https://github.com/microsoft/terminal/issues/11276
     //
-    // The simplified PowerShell template (`& $wtBin @Arguments`) works correctly
+    // The simplified PowerShell template (`& $wtBin @args`) works correctly
     // in normal terminal usage. Only the test harness is affected because cargo
     // test redirects stdout to capture test output.
     //
@@ -3947,10 +3915,9 @@ mod windows_tests {
         eprintln!("ConPTY test output: {:?}", output);
         eprintln!("ConPTY test exit code: {}", exit_code);
 
-        // Accept exit code 0 or check for expected output
         // On ConPTY, we should now get the output without blocking
         assert!(
-            output.contains("CONPTY_WORKS") || exit_code == 0,
+            output.contains("CONPTY_WORKS") && exit_code == 0,
             "ConPTY basic test should work. Output: {}, Exit: {}",
             output,
             exit_code
@@ -4058,7 +4025,7 @@ mod windows_tests {
         eprintln!("=== End Output ===");
 
         assert_eq!(output.exit_code, 0, "PowerShell: Command should succeed");
-        output.assert_no_directive_leaks();
+        output.assert_final_dir(&sibling_worktree(&repo, "feature"));
 
         assert!(
             output.combined.contains("Created branch") && output.combined.contains("and worktree"),
@@ -4081,7 +4048,7 @@ mod windows_tests {
             output.exit_code, 1,
             "PowerShell: Command should fail with exit code 1"
         );
-        output.assert_no_directive_leaks();
+        output.assert_final_dir(repo.root_path());
         assert!(
             output.combined.contains("already exists"),
             "PowerShell: Error message should mention 'already exists'.\nOutput:\n{}",
@@ -4099,7 +4066,7 @@ mod windows_tests {
         let output = exec_through_wrapper("powershell", &repo, "remove", &["to-remove"]);
 
         assert_eq!(output.exit_code, 0, "PowerShell: Command should succeed");
-        output.assert_no_directive_leaks();
+        output.assert_final_dir(repo.root_path());
     }
 
     /// Test that PowerShell shell integration works for wt list
@@ -4109,7 +4076,7 @@ mod windows_tests {
         let output = exec_through_wrapper("powershell", &repo, "list", &[]);
 
         assert_eq!(output.exit_code, 0, "PowerShell: Command should succeed");
-        output.assert_no_directive_leaks();
+        output.assert_final_dir(repo.root_path());
 
         // Should show the main worktree
         assert!(
@@ -4146,7 +4113,7 @@ mod windows_tests {
             "PowerShell: Should propagate exit code 42 from --execute.\nOutput:\n{}",
             output.combined
         );
-        output.assert_no_directive_leaks();
+        output.assert_final_dir(&sibling_worktree(&repo, "feature"));
     }
 
     /// Test that PowerShell handles branch names with slashes correctly
@@ -4161,7 +4128,7 @@ mod windows_tests {
             "PowerShell: Should handle branch names with slashes.\nOutput:\n{}",
             output.combined
         );
-        output.assert_no_directive_leaks();
+        output.assert_final_dir(&sibling_worktree(&repo, "feature-auth"));
 
         // Verify the worktree was created with sanitized name
         assert!(
@@ -4187,7 +4154,7 @@ mod windows_tests {
             "PowerShell: Should handle branch names with dashes/underscores.\nOutput:\n{}",
             output.combined
         );
-        output.assert_no_directive_leaks();
+        output.assert_final_dir(&sibling_worktree(&repo, "my-feature_branch"));
     }
 
     /// Test that PowerShell wrapper function is properly registered
@@ -4218,9 +4185,7 @@ mod windows_tests {
             wrapper_script
         );
 
-        let config_path = repo.test_config_path().to_string_lossy().to_string();
-        let approvals_path = repo.test_approvals_path().to_string_lossy().to_string();
-        let env_vars = build_test_env_vars(&config_path, &approvals_path);
+        let env_vars = build_test_env_vars(&repo);
 
         let (combined, exit_code) =
             exec_in_pty_interactive("powershell", &script, repo.root_path(), &env_vars, &[]);
@@ -4251,8 +4216,8 @@ mod windows_tests {
              $env:WORKTRUNK_CONFIG_PATH = {}\n\
              $env:WORKTRUNK_APPROVALS_PATH = {}\n\
              {}\n\
-             $completers = Get-ArgumentCompleter -Native\n\
-             if ($completers | Where-Object {{ $_.CommandName -eq 'wt' }}) {{\n\
+             $completion = TabExpansion2 -inputScript 'wt sw' -cursorColumn 5\n\
+             if ($completion.CompletionMatches | Where-Object {{ $_.CompletionText -eq 'switch' }}) {{\n\
                  Write-Host 'COMPLETION_REGISTERED'\n\
                  exit 0\n\
              }} else {{\n\
@@ -4265,18 +4230,15 @@ mod windows_tests {
             wrapper_script
         );
 
-        let config_path = repo.test_config_path().to_string_lossy().to_string();
-        let approvals_path = repo.test_approvals_path().to_string_lossy().to_string();
-        let env_vars = build_test_env_vars(&config_path, &approvals_path);
+        let env_vars = build_test_env_vars(&repo);
 
         let (combined, exit_code) =
             exec_in_pty_interactive("powershell", &script, repo.root_path(), &env_vars, &[]);
 
-        // Completion registration might fail silently if COMPLETE env handling differs
-        // Just verify the wrapper loaded without errors
+        // `COMPLETION_NOT_REGISTERED` doesn't contain this marker.
         assert!(
-            exit_code == 0 || combined.contains("COMPLETION"),
-            "PowerShell: Should attempt completion registration.\nOutput:\n{}",
+            exit_code == 0 && combined.contains("COMPLETION_REGISTERED"),
+            "PowerShell: Should register completions.\nOutput:\n{}",
             combined
         );
     }
@@ -4301,7 +4263,7 @@ mod windows_tests {
             "PowerShell: step for-each should succeed.\nOutput:\n{}",
             output.combined
         );
-        output.assert_no_directive_leaks();
+        output.assert_final_dir(repo.root_path());
     }
 
     /// Test that PowerShell handles help output correctly
@@ -4315,7 +4277,7 @@ mod windows_tests {
             "PowerShell: --help should succeed.\nOutput:\n{}",
             output.combined
         );
-        output.assert_no_directive_leaks();
+        output.assert_final_dir(repo.root_path());
 
         // Should show usage information
         assert!(
@@ -4347,9 +4309,7 @@ mod windows_tests {
             wrapper_script
         );
 
-        let config_path = repo.test_config_path().to_string_lossy().to_string();
-        let approvals_path = repo.test_approvals_path().to_string_lossy().to_string();
-        let env_vars = build_test_env_vars(&config_path, &approvals_path);
+        let env_vars = build_test_env_vars(&repo);
 
         let (combined, exit_code) =
             exec_in_pty_interactive("powershell", &script, repo.root_path(), &env_vars, &[]);
@@ -4380,7 +4340,7 @@ mod windows_tests {
             "PowerShell: merge should succeed.\nOutput:\n{}",
             output.combined
         );
-        output.assert_no_directive_leaks();
+        output.assert_final_dir(repo.root_path());
     }
 
     /// Test that PowerShell switch with execute works
@@ -4410,7 +4370,7 @@ mod windows_tests {
             "PowerShell: switch with execute should succeed.\nOutput:\n{}",
             output.combined
         );
-        output.assert_no_directive_leaks();
+        output.assert_final_dir(&sibling_worktree(&repo, "test-exec"));
 
         assert!(
             output.combined.contains("executed"),
@@ -4434,7 +4394,7 @@ mod windows_tests {
             "PowerShell: switch to existing should succeed.\nOutput:\n{}",
             output.combined
         );
-        output.assert_no_directive_leaks();
+        output.assert_final_dir(repo.worktree_path("existing-feature"));
     }
 
     /// Test PowerShell with --format json output
@@ -4448,7 +4408,7 @@ mod windows_tests {
             "PowerShell: list --format json should succeed.\nOutput:\n{}",
             output.combined
         );
-        output.assert_no_directive_leaks();
+        output.assert_final_dir(repo.root_path());
 
         // JSON output should be parseable (contains array brackets)
         assert!(
@@ -4469,7 +4429,7 @@ mod windows_tests {
             "PowerShell: config show should succeed.\nOutput:\n{}",
             output.combined
         );
-        output.assert_no_directive_leaks();
+        output.assert_final_dir(repo.root_path());
     }
 
     /// Test PowerShell version command
@@ -4483,11 +4443,11 @@ mod windows_tests {
             "PowerShell: --version should succeed.\nOutput:\n{}",
             output.combined
         );
-        output.assert_no_directive_leaks();
+        output.assert_final_dir(repo.root_path());
 
         // Should contain version number
         assert!(
-            output.combined.contains("wt ") || output.combined.contains("worktrunk"),
+            output.combined.contains("wt "),
             "PowerShell: Should show version info.\nOutput:\n{}",
             output.combined
         );
@@ -4532,7 +4492,7 @@ mod windows_tests {
             "PowerShell: switch to existing worktree should succeed.\nOutput:\n{}",
             output.combined
         );
-        output.assert_no_directive_leaks();
+        output.assert_final_dir(repo.worktree_path("feature-first"));
     }
 
     /// Test PowerShell with long branch names
@@ -4547,7 +4507,7 @@ mod windows_tests {
             "PowerShell: Should handle long branch names.\nOutput:\n{}",
             output.combined
         );
-        output.assert_no_directive_leaks();
+        output.assert_final_dir(&sibling_worktree(&repo, long_name));
     }
 
     /// Test PowerShell remove with branch name argument
@@ -4565,7 +4525,7 @@ mod windows_tests {
             "PowerShell: remove by name should succeed.\nOutput:\n{}",
             output.combined
         );
-        output.assert_no_directive_leaks();
+        output.assert_final_dir(repo.root_path());
     }
 
     /// Test PowerShell list with verbose output
@@ -4588,7 +4548,7 @@ mod windows_tests {
             "PowerShell: list --verbose should succeed.\nOutput:\n{}",
             output.combined
         );
-        output.assert_no_directive_leaks();
+        output.assert_final_dir(repo.root_path());
     }
 
     /// Test PowerShell config shell init output
@@ -4607,7 +4567,7 @@ mod windows_tests {
             "PowerShell: config shell init should succeed.\nOutput:\n{}",
             output.combined
         );
-        output.assert_no_directive_leaks();
+        output.assert_final_dir(repo.root_path());
 
         // Should output PowerShell init script
         assert!(
@@ -4630,7 +4590,7 @@ mod windows_tests {
             "PowerShell: switch to nonexistent branch should fail.\nOutput:\n{}",
             output.combined
         );
-        output.assert_no_directive_leaks();
+        output.assert_final_dir(repo.root_path());
     }
 
     /// Test PowerShell step next command
@@ -4644,7 +4604,7 @@ mod windows_tests {
         let output = exec_through_wrapper("powershell", &repo, "step", &["next"]);
 
         // Step next might succeed or indicate nothing to step to
-        output.assert_no_directive_leaks();
+        output.assert_final_dir(repo.root_path());
     }
 
     /// Test PowerShell step prev command
@@ -4658,7 +4618,7 @@ mod windows_tests {
         let output = exec_through_wrapper("powershell", &repo, "step", &["prev"]);
 
         // Step prev might succeed or indicate nothing to step to
-        output.assert_no_directive_leaks();
+        output.assert_final_dir(repo.root_path());
     }
 
     /// Test PowerShell handles paths with spaces (common on Windows)
@@ -4676,7 +4636,7 @@ mod windows_tests {
             "PowerShell: Should handle special chars in branch names.\nOutput:\n{}",
             output.combined
         );
-        output.assert_no_directive_leaks();
+        output.assert_final_dir(&sibling_worktree(&repo, "fix_bug-123"));
     }
 
     /// Test PowerShell hook show command
@@ -4690,6 +4650,6 @@ mod windows_tests {
             "PowerShell: hook show should succeed.\nOutput:\n{}",
             output.combined
         );
-        output.assert_no_directive_leaks();
+        output.assert_final_dir(repo.root_path());
     }
 }

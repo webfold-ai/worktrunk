@@ -120,6 +120,15 @@ fn test_remove_help_shows_delete_branch_override() {
 #[case("help_config_show", "config show --help")]
 #[case("help_config_update", "config update --help")]
 #[case("help_config_plugins", "config plugins --help")]
+#[case("help_config_plugins_antigravity", "config plugins antigravity --help")]
+#[case(
+    "help_config_plugins_antigravity_install",
+    "config plugins antigravity install --help"
+)]
+#[case(
+    "help_config_plugins_antigravity_uninstall",
+    "config plugins antigravity uninstall --help"
+)]
 #[case("help_config_plugins_codex", "config plugins codex --help")]
 #[case(
     "help_config_plugins_codex_install",
@@ -136,6 +145,15 @@ fn test_remove_help_shows_delete_branch_override() {
 #[case(
     "help_config_plugins_codex_uninstall",
     "config plugins codex uninstall --help"
+)]
+#[case("help_config_plugins_copilot", "config plugins copilot --help")]
+#[case(
+    "help_config_plugins_copilot_install",
+    "config plugins copilot install --help"
+)]
+#[case(
+    "help_config_plugins_copilot_uninstall",
+    "config plugins copilot uninstall --help"
 )]
 #[case("help_config_plugins_pi", "config plugins pi --help")]
 #[case("help_config_plugins_pi_install", "config plugins pi install --help")]
@@ -223,14 +241,26 @@ fn test_help_goes_to_stdout() {
 
 /// When stdout is piped, help must be plain text — no ANSI escapes leaking into
 /// `wt --help > file.txt` or `wt --help | less`. Built from `wt_command()` for
-/// HOME/config isolation, then clears the `CLICOLOR_FORCE` it sets so color
-/// detection sees a non-tty (piped) stdout.
+/// HOME/config isolation (which also strips an inherited `NO_COLOR`), then
+/// clears the `CLICOLOR_FORCE` it sets so color detection sees a non-tty
+/// (piped) stdout.
 #[test]
 fn test_help_strips_ansi_when_piped() {
+    // Control: the same help is styled when color is forced, so an escape-free
+    // piped result below comes from tty detection, not from unstyled help.
+    let forced = wt_command()
+        .arg("--help")
+        .output()
+        .expect("failed to run wt --help");
+    assert!(
+        String::from_utf8_lossy(&forced.stdout).contains('\x1b'),
+        "wt --help with CLICOLOR_FORCE should be styled"
+    );
+
     let output = wt_command()
         .arg("--help")
         .env_remove("CLICOLOR_FORCE")
-        .env("NO_COLOR", "1")
+        .env_remove("CLICOLOR")
         .output()
         .expect("failed to run wt --help");
 
@@ -349,6 +379,8 @@ fn test_help_description_no_subcommand() {
     );
 }
 
+/// An unknown name is a custom subcommand, so the flag is its argument and wt
+/// reports the missing command rather than describing it.
 #[test]
 fn test_help_description_unknown_command() {
     let output = wt_command()
@@ -356,10 +388,13 @@ fn test_help_description_unknown_command() {
         .output()
         .expect("failed to run wt --help-description");
 
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = String::from_utf8_lossy(&output.stderr)
+        .ansi_strip()
+        .into_owned();
+    assert!(!output.status.success(), "{stderr}");
     assert!(
-        stderr.contains("Unknown command"),
-        "Expected unknown command error, got: {stderr}"
+        stderr.contains("unrecognized subcommand 'nonexistent'"),
+        "Expected unrecognized subcommand error, got: {stderr}"
     );
 }
 

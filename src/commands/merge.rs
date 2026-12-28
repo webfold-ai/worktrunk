@@ -15,12 +15,12 @@ use worktrunk::styling::{eprintln, info_message};
 use crate::output::print_json;
 
 use super::command_approval::approve_commit_template_append;
-use super::command_executor::FailureStrategy;
 use super::commit::{CommitOptions, HookGate, PreApprovedGuidance};
 use super::context::CommandEnv;
 use super::flag_pair;
 use super::hook_plan::{ApprovedHookPlan, HookPlanBuilder, execute_planned_hook};
 use super::hooks::HookAnnouncer;
+use super::step::SquashResult;
 use super::template_vars::TemplateVars;
 use super::worktree::{
     FinishAfterMergeArgs, MergeOperations, PushKind, finish_after_merge, handle_no_ff_merge,
@@ -258,19 +258,8 @@ fn merge_in(
     // to this branch, so refuse up front with the real reason rather than
     // failing late in the push step. Local-only check — no fetch.
     if let Some(upstream) = repo.span_upstream(&target_branch)? {
-        let target_sha = repo
-            .run_command(&[
-                "rev-parse",
-                "--verify",
-                "--end-of-options",
-                &format!("refs/heads/{target_branch}"),
-            ])?
-            .trim()
-            .to_string();
-        let upstream_sha = repo
-            .run_command(&["rev-parse", "--verify", "--end-of-options", &upstream])?
-            .trim()
-            .to_string();
+        let target_sha = repo.rev_parse_commit(&format!("refs/heads/{target_branch}"))?;
+        let upstream_sha = repo.rev_parse_commit(&upstream)?;
         if repo.is_ancestor_by_sha(&target_sha, &upstream_sha)? {
             let carried = repo.count_commits(&target_branch, &upstream)?;
             let (commit_text, pronoun) = if carried == 1 {
@@ -305,8 +294,8 @@ fn merge_in(
     };
 
     // Quick check for command approval: will removal be attempted?
-    // The authoritative guard is prepare_merge_removal (shared with wt remove),
-    // but we need a lightweight answer here to decide whether to include
+    // The authoritative guards are in `finish_after_merge`, which shares
+    // `wt remove`'s checks, but we need a lightweight answer here to decide whether to include
     // pre-remove/post-remove hooks in the batch approval prompt.
     let on_target = current_branch == target_branch;
     let remove_requested = remove && !on_target;
@@ -432,32 +421,29 @@ fn merge_in(
             false // No dirty changes or --no-commit
         };
 
-        // Squash commits if enabled - track whether squashing occurred.
+        // Squash commits if enabled - track what that did.
         // Pass `commit_hooks` (not the shadowed `verify`) so handle_squash gets the
         // --no-hooks vs declined-approval distinction.
-        progress.squashed = if squash_enabled {
-            matches!(
-                super::step::squash::handle_squash_in(
-                    env,
-                    Some(&target_branch),
-                    yes,
-                    commit_hooks,
-                    Some(stage_mode),
-                    &mut announcer,
-                    guidance,
-                )
-                .map_err(|failure| {
-                    progress.squashed = matches!(
-                        failure.result.as_deref(),
-                        Some(super::step::SquashResult::Squashed { .. })
-                    );
-                    failure.error
-                })?,
-                super::step::SquashResult::Squashed { .. }
-            )
-        } else {
-            false
-        };
+        if squash_enabled {
+            let squash = super::step::squash::handle_squash_in(
+                env,
+                Some(&target_branch),
+                yes,
+                commit_hooks,
+                Some(stage_mode),
+                &mut announcer,
+                guidance,
+            );
+            // A failure after the commit landed still carries its result.
+            let result = match &squash {
+                Ok(result) => Some(result),
+                Err(failure) => failure.result.as_deref(),
+            };
+            // With no commits to squash, uncommitted changes are committed.
+            progress.committed = matches!(result, Some(SquashResult::Committed { .. }));
+            progress.squashed = matches!(result, Some(SquashResult::Squashed { .. }));
+            squash.map_err(|failure| failure.error)?;
+        }
 
         // Rebase onto target - track whether rebasing occurred
         progress.rebased = if rebase {
@@ -471,10 +457,7 @@ fn merge_in(
             // above. Merge commits in that graph are valid as long as the target
             // can fast-forward to the final tip.
             let target_ref = format!("refs/heads/{target_branch}");
-            let target_sha = repo
-                .run_command(&["rev-parse", "--verify", "--end-of-options", &target_ref])?
-                .trim()
-                .to_string();
+            let target_sha = repo.rev_parse_commit(&target_ref)?;
             let source_sha = current_wt
                 .run_command(&["rev-parse", "--verify", "HEAD"])?
                 .trim()
@@ -502,7 +485,6 @@ fn merge_in(
                 &ctx,
                 HookType::PreMerge,
                 &vars.as_extra_vars(),
-                FailureStrategy::FailFast,
                 crate::output::pre_hook_display_path(ctx.worktree_path),
             )?;
         }

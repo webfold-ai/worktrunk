@@ -27,7 +27,7 @@ use sha2::{Digest, Sha256};
 use super::template_analysis::TemplateVars;
 use crate::git::{Diagnostic, HookType, Repository};
 use crate::path::to_posix_path;
-use crate::shell_exec::{ShellEscapeMode, shell_escape_for};
+use crate::shell_exec::{ShellEscapeMode, shell_escape_for, shell_join};
 use crate::styling::{
     eprintln, error_message, format_bash_with_gutter, format_with_gutter, hint_message,
     info_message, verbosity,
@@ -570,16 +570,6 @@ pub enum VarsMode {
     Resolve,
     /// Render each reference back as `{{ vars.<key> }}`, for a preview.
     Literal,
-}
-
-/// Space-join POSIX-shell-escaped args — the canonical rendering of
-/// `{{ args }}` used by both `ShellArgs::render` (template expansion) and the
-/// alias `-v` variable table. Always POSIX: see [`ShellArgs`].
-fn shell_join(args: &[String]) -> String {
-    args.iter()
-        .map(|a| shell_escape_for(ShellEscapeMode::Posix, a))
-        .collect::<Vec<_>>()
-        .join(" ")
 }
 
 /// Hash a string to a port in range 10000-19999.
@@ -1247,6 +1237,25 @@ pub fn expand_template(
     expand_template_with(template, vars, escape_mode, repo, name, VarsMode::Resolve)
 }
 
+/// Whether `template` renders as a path template with `vars`, without the
+/// `-v`/`-vv` output [`expand_template`] writes for an expansion it reports.
+pub fn template_renders(
+    template: &str,
+    vars: &HashMap<&str, &str>,
+    repo: &Repository,
+    name: &str,
+) -> bool {
+    render_template(
+        template,
+        vars,
+        ShellEscapeMode::Literal,
+        repo,
+        name,
+        VarsMode::Resolve,
+    )
+    .is_ok()
+}
+
 /// [`expand_template`], with control over how `{{ vars.<key> }}` resolves.
 ///
 /// Previews pass [`VarsMode::Literal`] so a `vars.*` reference renders back as
@@ -1289,14 +1298,14 @@ pub fn expand_template_with(
         tracing::debug!(name = %name, "[template:{name}] result={:?}", redact_credentials(&result));
     }
 
-    // -v: Nice styled output showing template expansion. The source template
+    // -v and up: Nice styled output showing template expansion. The source template
     // and the rendered result each get a labeled info header above a bash gutter
     // block, so the eye separates input from output. Callers that emit several
     // expansions in a row (or a single standalone one, like `wt step eval`) add
     // a trailing blank to separate them; in a command pipeline the executor
     // already provides that separation.
     // Single atomic write to avoid interleaving in multi-threaded execution
-    if verbose == 1 {
+    if verbose >= 1 {
         let source_header = info_message(cformat!("<bold>{name}</> source"));
         let source_gutter = format_bash_with_gutter(template);
         let result_header = info_message(cformat!("<bold>{name}</> result"));

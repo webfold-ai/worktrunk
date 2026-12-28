@@ -297,6 +297,27 @@ fn test_doc_hash_port_filter(repo: TestRepo) {
     assert_eq!(result, result2, "hash_port should be deterministic");
 }
 
+#[rstest]
+#[case(Some("feature-auth"), "feature-auth")]
+#[case(None, "/tmp/checkout/worktrunk")]
+fn test_doc_dev_server_port(repo: TestRepo, #[case] branch: Option<&str>, #[case] port_key: &str) {
+    let repository = Repository::at(repo.root_path()).unwrap();
+    let mut vars = HashMap::from([("worktree_path", "/tmp/checkout/worktrunk")]);
+    if let Some(branch) = branch {
+        vars.insert("branch", branch);
+    }
+
+    let port = expand_template(
+        "{{ branch | default(worktree_path) | hash_port }}",
+        &vars,
+        ShellEscapeMode::Literal,
+        &repository,
+        "test",
+    )
+    .unwrap();
+    assert_eq!(port, hash_port(port_key).to_string());
+}
+
 // =============================================================================
 // Concatenation with hash_port (docs/src/content/docs/tips-patterns.md)
 // CRITICAL: These test the operator precedence issue from PR #373
@@ -395,20 +416,18 @@ fn test_doc_hash_port_repo_branch_concatenation(repo: TestRepo) {
 #[rstest]
 fn test_doc_example_database_vars(repo: TestRepo) {
     // From docs/src/content/docs/tips-patterns.md, "Database per worktree" —
-    // the `set-vars` step that derives the container name and port:
-    //   wt config state vars set container='{{ repo }}-{{ branch | sanitize }}-postgres' &&
-    //   wt config state vars set port='{{ ('db-' ~ branch) | hash_port }}'
+    // the container name the `set-vars` step stores:
+    //   container=postgres-{{ (repo ~ '-' ~ branch) | sanitize_db }}
+    // The parentheses make `sanitize_db` apply to the joined name, not to
+    // `branch` alone.
 
     let repository = Repository::at(repo.root_path()).unwrap();
     let mut vars = HashMap::new();
     vars.insert("repo", "myproject");
-    vars.insert("branch", "feature-auth");
-
-    let template = r#"wt config state vars set container='{{ repo }}-{{ branch | sanitize }}-postgres' &&
-wt config state vars set port='{{ ('db-' ~ branch) | hash_port }}'"#;
+    vars.insert("branch", "feature/auth");
 
     let result = expand_template(
-        template,
+        "postgres-{{ (repo ~ '-' ~ branch) | sanitize_db }}",
         &vars,
         ShellEscapeMode::Literal,
         &repository,
@@ -416,23 +435,22 @@ wt config state vars set port='{{ ('db-' ~ branch) | hash_port }}'"#;
     )
     .unwrap();
 
-    // Check the container name uses sanitized branch
-    assert!(
-        result.contains("container='myproject-feature-auth-postgres'"),
-        "Container name should use sanitized branch, got: {result}"
+    assert_eq!(
+        result,
+        format!(
+            "postgres-{}",
+            worktrunk::config::sanitize_db("myproject-feature/auth")
+        )
     );
-
-    // Check the port is a hash of "db-feature-auth"
-    let expected_port = hash_port("db-feature-auth");
     assert!(
-        result.contains(&format!("port='{expected_port}'")),
-        "Port should be hash of 'db-feature-auth', expected {expected_port}, got: {result}"
+        result.starts_with("postgres-myproject_feature_auth_"),
+        "Container name should sanitize the joined repo and branch, got: {result}"
     );
 }
 
 /// Runs the "Database per worktree" `set-vars` step exactly as the docs write
 /// it (read from the page, not copied here), through a `wt` alias so templates
-/// expand as in a hook. The expansion test above can't catch a command `wt`
+/// expand as in a hook. An expansion test can't catch a command `wt`
 /// rejects — the recipe once passed three pairs to one `vars set`, which takes
 /// a single `KEY=VALUE`.
 #[cfg(unix)]
@@ -460,17 +478,9 @@ fn test_doc_example_database_set_vars_step_runs(repo: TestRepo) {
     user_config.insert("aliases".into(), aliases.into());
     repo.write_test_config(&toml::to_string(&user_config).unwrap());
 
-    let path = format!(
-        "{}:{}",
-        crate::common::wt_bin().parent().unwrap().display(),
-        std::env::var("PATH").unwrap_or_default()
-    );
-    let output = repo
-        .wt_command()
-        .args(["step", "set-vars"])
-        .env("PATH", path)
-        .output()
-        .unwrap();
+    let mut cmd = repo.wt_command();
+    crate::common::prepend_path(&mut cmd, crate::common::wt_bin().parent().unwrap());
+    let output = cmd.args(["step", "set-vars"]).output().unwrap();
     assert!(
         output.status.success(),
         "set-vars step from the docs failed: {}",
@@ -575,6 +585,76 @@ fn test_doc_example_vars_tojson(repo: TestRepo) {
         result,
         r#"curl -X POST localhost:3000/seed -d '{"name": "it\u0027s", "port": 3000}'"#
     );
+}
+
+const FEATURES_ALIAS: &str = "cargo test --features {{ vars.features | default('default') }}";
+const ENV_HOOK: &str = "{{ vars.env | default('dev') }}";
+
+#[rstest]
+#[case::features_unset(FEATURES_ALIAS, "features", None, "cargo test --features default")]
+#[case::features_set(FEATURES_ALIAS, "features", Some("fast"), "cargo test --features fast")]
+#[case::env_unset(ENV_HOOK, "env", None, "dev")]
+#[case::env_set(ENV_HOOK, "env", Some("staging"), "staging")]
+fn test_doc_example_vars_default(
+    repo: TestRepo,
+    #[case] template: &str,
+    #[case] key: &str,
+    #[case] value: Option<&str>,
+    #[case] expected: &str,
+) {
+    // From docs/src/content/docs/tips-patterns.md:
+    // "`wt` aliases": test = "cargo test --features {{ vars.features | default('default') }}"
+    // "Per-branch variables": `wt config state vars set env=staging`, then
+    //   {{ vars.env | default('dev') }}
+    if let Some(value) = value {
+        let output = repo
+            .wt_command()
+            .args(["config", "state", "vars", "set", &format!("{key}={value}")])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "vars set failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    let repository = Repository::at(repo.root_path()).unwrap();
+    let mut vars = HashMap::new();
+    vars.insert("branch", "main");
+
+    let result = expand_template(
+        template,
+        &vars,
+        ShellEscapeMode::Literal,
+        &repository,
+        "test",
+    )
+    .unwrap();
+    assert_eq!(result, expected);
+}
+
+#[rstest]
+fn test_doc_example_cmux_workspace_title(repo: TestRepo) {
+    // From docs/src/content/docs/tips-patterns.md, cmux recipe:
+    // jq -r --arg t {{ (repo | sanitize) ~ '/' ~ (branch | sanitize) }}
+
+    let repository = Repository::at(repo.root_path()).unwrap();
+    let mut vars = HashMap::new();
+    vars.insert("repo", r"my/repo");
+    vars.insert("branch", "feature/auth");
+
+    let result = expand_template(
+        "{{ (repo | sanitize) ~ '/' ~ (branch | sanitize) }}",
+        &vars,
+        ShellEscapeMode::Literal,
+        &repository,
+        "test",
+    )
+    .unwrap();
+    // Matches the `--name {{ repo | sanitize }}/{{ branch | sanitize }}` the
+    // recipe's pre-start hook gives the workspace.
+    assert_eq!(result, "my-repo/feature-auth");
 }
 
 #[rstest]

@@ -422,19 +422,7 @@ fn test_promote_detached_head_main(mut repo: TestRepo) {
     let _feature_path = repo.add_worktree("feature");
 
     // Detach HEAD in main worktree
-    let sha = repo
-        .git_command()
-        .args(["rev-parse", "HEAD"])
-        .current_dir(repo.root_path())
-        .run()
-        .unwrap();
-    let sha = String::from_utf8_lossy(&sha.stdout).trim().to_string();
-
-    repo.git_command()
-        .args(["checkout", "--detach", &sha])
-        .current_dir(repo.root_path())
-        .run()
-        .unwrap();
+    repo.detach_head();
 
     // Promote should fail due to detached HEAD
     assert_cmd_snapshot!(make_snapshot_cmd(
@@ -911,6 +899,67 @@ fn test_promote_swap_refuses_destination_outside_worktree(mut repo: TestRepo) {
     assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
 }
 
+/// When only one branch's `.worktreeinclude` selects a path, promote leaves the
+/// other worktree's copy in place and keeps the staged one, overwriting neither.
+#[rstest]
+fn test_promote_swap_refuses_to_overwrite_unselected_file(mut repo: TestRepo) {
+    let feature_path = repo.add_worktree("feature");
+    commit_ignore_and_include(&repo, &feature_path, ".env\nconfig.local\n", ".env\n");
+    repo.run_git(&["rm", "-q", ".worktreeinclude"]);
+    repo.run_git(&["commit", "-m", "drop include"]);
+    fs::write(repo.root_path().join("config.local"), "main").unwrap();
+    fs::write(feature_path.join("config.local"), "feature").unwrap();
+
+    let output = repo
+        .wt_command()
+        .args(["step", "promote", "feature"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(stderr.contains("distributing config.local"), "{stderr}");
+    assert_eq!(
+        fs::read_to_string(feature_path.join("config.local")).unwrap(),
+        "feature"
+    );
+    assert_eq!(
+        fs::read_to_string(
+            repo.root_path()
+                .join(".git/wt/staging/promote/a/config.local")
+        )
+        .unwrap(),
+        "main"
+    );
+}
+
+/// An ignored file `.worktreeinclude` doesn't select stays in the worktree, so a
+/// branch that tracks the same path is refused rather than checked out over it.
+#[rstest]
+fn test_promote_swap_refuses_tracked_file_over_unselected_file(mut repo: TestRepo) {
+    let feature_path = repo.add_worktree("feature");
+    commit_ignore_and_include(&repo, &feature_path, ".env\nconfig.local\n", ".env\n");
+    fs::write(feature_path.join("config.local"), "tracked").unwrap();
+    repo.run_git_in(&feature_path, &["add", "-f", "config.local"]);
+    repo.run_git_in(&feature_path, &["commit", "-m", "track config"]);
+    fs::write(repo.root_path().join("config.local"), "main").unwrap();
+
+    let output = repo
+        .wt_command()
+        .args(["step", "promote", "feature"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("branch exchange failed at: switch main"),
+        "{stderr}"
+    );
+    assert_eq!(
+        fs::read_to_string(repo.root_path().join("config.local")).unwrap(),
+        "main"
+    );
+}
+
 /// No stale staging directory left after successful promote
 #[rstest]
 fn test_promote_swap_no_staging_leftover(mut repo: TestRepo) {
@@ -1070,19 +1119,7 @@ fn test_promote_detached_head_linked(mut repo: TestRepo) {
     let feature_path = repo.add_worktree("feature");
 
     // Detach HEAD in the linked worktree
-    let sha = repo
-        .git_command()
-        .args(["rev-parse", "HEAD"])
-        .current_dir(&feature_path)
-        .run()
-        .unwrap();
-    let sha = String::from_utf8_lossy(&sha.stdout).trim().to_string();
-
-    repo.git_command()
-        .args(["checkout", "--detach", &sha])
-        .current_dir(&feature_path)
-        .run()
-        .unwrap();
+    repo.detach_head_in_worktree("feature");
 
     // No-arg promote from linked worktree should fail due to detached HEAD
     assert_cmd_snapshot!(make_snapshot_cmd(

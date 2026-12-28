@@ -178,12 +178,15 @@ fn test_eval_conditional(repo: TestRepo) {
 }
 
 /// `{{ commit }}` resolves to the running worktree's HEAD SHA on the on-branch
-/// hot path. `build_hook_context` resolves it via `git rev-parse <branch>`
-/// (always fresh from the ref store), so the value tracks any HEAD movement
-/// during the command.
+/// path. `build_hook_context` resolves the branch by its full `refs/heads/`
+/// name, so a tag with the branch's name pointing elsewhere cannot shadow it.
 #[rstest]
 fn test_eval_commit_matches_head_sha(repo: TestRepo) {
+    let tagged = repo.git_output(&["rev-parse", "HEAD"]);
+    repo.commit("second commit");
+    repo.run_git(&["tag", "main", &tagged]);
     let expected = repo.git_output(&["rev-parse", "HEAD"]);
+    assert_ne!(expected, tagged, "tag `main` must point away from HEAD");
 
     let output = repo
         .wt_command()
@@ -256,7 +259,7 @@ fn test_eval_expected_worktree_path_of_branch_in_worktree_path_template(repo: Te
         ])
         .output()
         .unwrap();
-    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(output.status.code(), Some(2));
     assert!(
         String::from_utf8_lossy(&output.stderr).contains(
             "expected_worktree_path_of_branch cannot be used in the worktree-path template"

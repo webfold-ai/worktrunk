@@ -14,7 +14,8 @@ use anyhow::Context;
 use worktrunk::HookType;
 use worktrunk::config::UserConfig;
 use worktrunk::git::{
-    BranchDeletionMode, ErrorExt, GitError, Repository, ResolvedWorktree, WorktrunkError,
+    BranchDeletionMode, ErrorCategory, ErrorExt, GitError, Repository, ResolvedWorktree,
+    WorktrunkError,
 };
 use worktrunk::styling::{eprintln, info_message};
 
@@ -24,11 +25,11 @@ use crate::output::{
     print_json,
 };
 
+use super::RemoveTarget;
 use super::hook_plan::{ApprovedHookPlan, HookPlanBuilder};
 use super::hooks::HookAnnouncer;
 use super::repository_ext::RepositoryCliExt;
 use super::worktree::{BranchFate, RemovalPlan, compute_worktree_path};
-use super::{RemoveTarget, flag_pair};
 
 /// The execution mode `--foreground` selects; the background default falls
 /// back to the standard detached `git worktree remove`.
@@ -133,6 +134,7 @@ fn detached_worktree_for<'a>(
 /// Errors are collected (not fatal) to support partial success.
 fn validate_remove_targets(
     repo: &Repository,
+    current_worktree: &Path,
     config: &UserConfig,
     branches: Vec<String>,
     keep_branch: bool,
@@ -144,14 +146,6 @@ fn validate_remove_targets(
         branch_only: Vec::new(),
         current: None,
         errors: Vec::new(),
-    };
-
-    let current_worktree = match repo.current_worktree().root() {
-        Ok(path) => dunce::canonicalize(&path).unwrap_or(path),
-        Err(e) => {
-            plans.record_error(e);
-            return plans;
-        }
     };
 
     // Dedupe inputs to avoid redundant planning/execution
@@ -224,7 +218,7 @@ fn validate_remove_targets(
             target,
             deletion_mode,
             force,
-            &current_worktree,
+            current_worktree,
             worktrees,
             snapshot.as_ref(),
         ) {
@@ -341,7 +335,7 @@ fn reap_worktree_processes(worktree_path: &Path, label: &str) {
 /// removed a worktree (branch-only deletions have no directory to scope by).
 /// The display label prefers the branch name, falling back to the worktree
 /// directory name. No-op on non-Unix, where `--reap` is rejected up front.
-fn maybe_reap_result(result: &RemovalPlan, reap_enabled: bool) {
+pub(crate) fn maybe_reap_result(result: &RemovalPlan, reap_enabled: bool) {
     #[cfg(unix)]
     if reap_enabled && let Some(path) = result.removed_worktree_path() {
         let label = result
@@ -353,6 +347,20 @@ fn maybe_reap_result(result: &RemovalPlan, reap_enabled: bool) {
     }
     #[cfg(not(unix))]
     let _ = (result, reap_enabled);
+}
+
+/// `--reap` relies on per-process cwd discovery (`lsof`/`ps`), which has no
+/// cheap Windows equivalent — reject it there rather than silently no-op.
+pub(crate) fn reject_reap_off_unix(reap: bool) -> anyhow::Result<()> {
+    #[cfg(not(unix))]
+    if reap {
+        return Err(ErrorCategory::InvalidInput
+            .error("--reap is not supported on Windows")
+            .into());
+    }
+    #[cfg(unix)]
+    let _ = reap;
+    Ok(())
 }
 
 /// Entry point for the `wt remove` command.
@@ -374,43 +382,30 @@ fn maybe_reap_result(result: &RemovalPlan, reap_enabled: bool) {
 ///      permissions, Windows file locks), removal falls back to
 ///      `git worktree remove` in the detached process.
 /// 4. **Post-remove hooks** run in the background after dispatch.
-/// 5. **Internal sweep** (fire-and-forget, after primary output): entries
-///    left in `.git/wt/trash/` start another detached drain, and orphaned `git fsmonitor--daemon` processes (worktree gone)
-///    are terminated. Runs last so it never delays the user-visible progress
-///    or success message. See [`super::process::run_internal_sweep`].
+/// 5. **Trash sweep** (fire-and-forget, after primary output): entries left in
+///    `.git/wt/trash/` start another detached drain. Runs last so it never
+///    delays the user-visible progress or success message. See
+///    [`super::process::sweep_trash`].
 pub fn handle_remove_command(args: RemoveArgs, yes: bool) -> anyhow::Result<()> {
     let json_mode = args.format == SwitchFormat::Json;
-    let verify = args.hooks.resolve();
+    let verify = args.removal.hooks.resolve();
     let config = UserConfig::load().context("Failed to load config")?;
     let repo = Repository::current().context("Failed to remove worktree")?;
 
-    // CLI flags override config; otherwise fall through to [remove] delete-branch
-    // (defaults to true).
     let project = repo.project_identifier().ok();
-    let cli_override = flag_pair(args.delete_branch, args.no_delete_branch);
-    let delete_branch =
-        cli_override.unwrap_or_else(|| config.remove(project.as_ref()).delete_branch());
+    let delete_branch = args.removal.delete_branch(&config, project.as_ref());
 
     // Validate conflicting flags
     if !delete_branch && args.force_delete {
-        let message = if args.no_delete_branch {
+        let message = if args.removal.no_delete_branch {
             "Cannot use --force-delete with --no-delete-branch"
         } else {
             "Cannot use --force-delete with [remove] delete-branch = false; use --delete-branch to override it"
         };
-        return Err(worktrunk::git::GitError::Other {
-            message: message.into(),
-        }
-        .into());
+        return Err(ErrorCategory::InvalidInput.error(message).into());
     }
 
-    // `--reap` relies on per-process cwd discovery (`lsof`/`ps`), which
-    // has no cheap Windows equivalent — reject it there rather than
-    // silently no-op.
-    #[cfg(not(unix))]
-    if args.reap {
-        return Err(anyhow::anyhow!("--reap is not supported on Windows"));
-    }
+    reject_reap_off_unix(args.removal.reap)?;
 
     // Helper: build and approve, once, the frozen hook plan the
     // removal will run. Every hook (`pre-remove` / `post-remove` per
@@ -464,8 +459,10 @@ pub fn handle_remove_command(args: RemoveArgs, yes: bool) -> anyhow::Result<()> 
     };
 
     // Validate ALL first, then approve, then execute
-    let plans = validate_remove_targets(
+    let current_worktree = repo.current_worktree().root()?;
+    let mut plans = validate_remove_targets(
         &repo,
+        &dunce::canonicalize(&current_worktree).unwrap_or(current_worktree),
         &config,
         branches,
         !delete_branch,
@@ -473,9 +470,8 @@ pub fn handle_remove_command(args: RemoveArgs, yes: bool) -> anyhow::Result<()> 
         args.force,
     );
 
-    let mut failed = !plans.errors.is_empty();
     if !plans.has_valid_plans() {
-        return Err(WorktrunkError::AlreadyDisplayed { exit_code: 1 }.into());
+        return Err(WorktrunkError::already_displayed(plans.errors));
     }
 
     // Early exit for benchmarking time-to-first-output
@@ -506,11 +502,11 @@ pub fn handle_remove_command(args: RemoveArgs, yes: bool) -> anyhow::Result<()> 
     // Execute all validated plans: others first, branch-only next, current last
     let show_branch = plans.others.len() + plans.branch_only.len() + plans.current.iter().len() > 1;
     let run = |result: &RemovalPlan| -> CommandResult<BranchFate> {
-        maybe_reap_result(result, args.reap);
+        maybe_reap_result(result, args.removal.reap);
         let mut announcer = HookAnnouncer::new(&repo, show_branch);
         let fate = handle_remove_output(
             result,
-            removal_execution(args.foreground),
+            removal_execution(args.removal.foreground),
             ForegroundStdin::Inherit,
             &plan,
             false,
@@ -537,7 +533,7 @@ pub fn handle_remove_command(args: RemoveArgs, yes: bool) -> anyhow::Result<()> 
                 break;
             }
             crate::print_command_error(&error);
-            failed = true;
+            plans.errors.push(error);
         }
     }
 
@@ -548,13 +544,10 @@ pub fn handle_remove_command(args: RemoveArgs, yes: bool) -> anyhow::Result<()> 
         return Err(error);
     }
 
-    // Fire-and-forget repo-wide internal cleanup (stale trash +
-    // orphaned fsmonitor daemons) — runs after primary output so
-    // it never delays the user-visible progress/success messages.
-    super::process::run_internal_sweep(&repo);
+    super::process::sweep_trash(&repo);
 
-    if failed {
-        return Err(WorktrunkError::AlreadyDisplayed { exit_code: 1 }.into());
+    if !plans.errors.is_empty() {
+        return Err(WorktrunkError::already_displayed(plans.errors));
     }
 
     Ok(())
@@ -573,6 +566,7 @@ mod tests {
 
         let plans = validate_remove_targets(
             &repo,
+            test.root_path(),
             &UserConfig::default(),
             vec![
                 "feature".to_string(),
@@ -603,6 +597,7 @@ mod tests {
 
         let plans = validate_remove_targets(
             &repo,
+            test.root_path(),
             &UserConfig::default(),
             vec!["missing-worktree".to_string(), "branch-only".to_string()],
             false,

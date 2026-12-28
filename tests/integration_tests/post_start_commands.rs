@@ -3,6 +3,7 @@ use crate::common::{
     repo, repo_with_remote, resolve_git_common_dir, set_temp_home_env, setup_snapshot_settings,
     wait_for_file, wait_for_file_content, wait_for_file_count, wait_for_file_lines,
 };
+use ansi_str::AnsiStr;
 use insta::assert_snapshot;
 use insta_cmd::assert_cmd_snapshot;
 use rstest::rstest;
@@ -26,7 +27,7 @@ fn snapshot_switch(test_name: &str, repo: &TestRepo, args: &[&str]) {
 }
 
 // ============================================================================
-// Post-Create Command Tests (sequential, blocking)
+// Pre-Start Command Tests (sequential, blocking)
 // ============================================================================
 
 #[rstest]
@@ -270,6 +271,29 @@ approved-commands = [
         set_temp_home_env(&mut cmd, temp_home.path());
         assert_cmd_snapshot!("post_start_verbose_template_expansion", cmd);
     });
+}
+
+/// `-vv` adds to what `-v` shows, the template detail included.
+#[rstest]
+fn test_double_verbose_keeps_template_expansion(repo: TestRepo) {
+    repo.write_test_config(r#"pre-start = "echo {{ branch }}""#);
+    for flag in ["-v", "-vv"] {
+        let output = repo
+            .wt_command()
+            .args([flag, "hook", "pre-start"])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr)
+            .ansi_strip()
+            .into_owned();
+        for detail in [
+            "pre-start user hook source\n  echo {{ branch }}",
+            "pre-start user hook result\n  echo main",
+            "pre-start template variables:",
+        ] {
+            assert!(stderr.contains(detail), "{flag}: no {detail:?} in {stderr}");
+        }
+    }
 }
 
 #[rstest]
@@ -542,7 +566,6 @@ approved-commands = [
 
 #[rstest]
 fn test_pre_start_inherits_stdin(repo: TestRepo) {
-    use crate::common::wt_command;
     use std::io::Write;
     use std::process::Stdio;
 
@@ -563,11 +586,8 @@ approved-commands = ["cat > captured.txt"]
     // Create worktree, piping a sentinel to wt's stdin. The pre-start hook
     // inherits that stdin, so `cat` captures the sentinel verbatim.
     let temp_home = worktrunk::testing::tempdir().unwrap();
-    let mut cmd = wt_command();
+    let mut cmd = repo.wt_command();
     cmd.args(["switch", "--create", "feature-stdin"])
-        .current_dir(repo.root_path())
-        .env("WORKTRUNK_CONFIG_PATH", repo.test_config_path())
-        .env("WORKTRUNK_APPROVALS_PATH", repo.test_approvals_path())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -610,7 +630,6 @@ approved-commands = ["cat > captured.txt"]
 #[rstest]
 #[cfg(unix)]
 fn test_post_start_script_reads_template_args(repo: TestRepo) {
-    use crate::common::wt_command;
     use std::os::unix::fs::PermissionsExt;
 
     // Create a scripts directory and a Python script that reads its context
@@ -659,11 +678,8 @@ approved-commands = ["{command}"]
 
     // Create worktree
     let temp_home = worktrunk::testing::tempdir().unwrap();
-    let mut cmd = wt_command();
-    cmd.args(["switch", "--create", "feature-script"])
-        .current_dir(repo.root_path())
-        .env("WORKTRUNK_CONFIG_PATH", repo.test_config_path())
-        .env("WORKTRUNK_APPROVALS_PATH", repo.test_approvals_path());
+    let mut cmd = repo.wt_command();
+    cmd.args(["switch", "--create", "feature-script"]);
     set_temp_home_env(&mut cmd, temp_home.path());
     let output = cmd.output().expect("failed to run wt switch");
 
@@ -708,8 +724,6 @@ approved-commands = ["{command}"]
 
 #[rstest]
 fn test_post_start_detached_hook_gets_no_stdin(repo: TestRepo) {
-    use crate::common::wt_command;
-
     // A detached hook has no terminal to inherit and receives no piped payload,
     // so a command that reads stdin sees EOF straight away. The `&& echo` marks
     // completion, since the captured file itself is expected to stay empty.
@@ -727,11 +741,8 @@ approved-commands = ["{command}"]
 
     // Create worktree
     let temp_home = worktrunk::testing::tempdir().unwrap();
-    let mut cmd = wt_command();
-    cmd.args(["switch", "--create", "bg-stdin"])
-        .current_dir(repo.root_path())
-        .env("WORKTRUNK_CONFIG_PATH", repo.test_config_path())
-        .env("WORKTRUNK_APPROVALS_PATH", repo.test_approvals_path());
+    let mut cmd = repo.wt_command();
+    cmd.args(["switch", "--create", "bg-stdin"]);
     set_temp_home_env(&mut cmd, temp_home.path());
     let output = cmd.output().expect("failed to run wt switch");
 
@@ -882,7 +893,7 @@ approved-commands = [
     let worktree_path = repo.root_path().parent().unwrap().join("repo.feature");
     assert!(
         worktree_path.join("setup.txt").exists(),
-        "Post-create command should have completed before wt exits"
+        "pre-start command should have completed before wt exits"
     );
 
     // Wait for background command
@@ -943,7 +954,7 @@ approved-commands = ["echo 'stdout output' && echo 'stderr output' >&2"]
         .find(|p| {
             p.file_name()
                 .and_then(|n| n.to_str())
-                .is_some_and(|n| n.starts_with("cmd-0"))
+                .is_some_and(|n| n.ends_with(".log") && n.starts_with("cmd-0"))
         })
         .expect("Should have a cmd-0 log file");
 
@@ -1143,7 +1154,11 @@ approved-commands = [
     ] {
         let log_file = log_files
             .iter()
-            .find(|e| e.file_name().to_string_lossy().starts_with(task))
+            .find(|e| {
+                let name = e.file_name();
+                let name = name.to_string_lossy();
+                name.ends_with(".log") && name.starts_with(task)
+            })
             .unwrap_or_else(|| panic!("should have log file for {task} in {post_start_dir:?}"));
 
         wait_for_file_content(&log_file.path());
@@ -1497,14 +1512,17 @@ approved-commands = ["echo '{{ target }}' > target_marker.txt"]
 
     // Create the destination worktree first, then switch back to main so the
     // next invocation exercises the existing-worktree switch path (not create).
-    repo.wt_command()
-        .args(["switch", "--create", "feature", "--no-hooks", "--yes"])
-        .output()
-        .expect("failed to pre-start feature worktree");
-    repo.wt_command()
-        .args(["switch", "main", "--no-hooks", "--yes"])
-        .output()
-        .expect("failed to switch back to main");
+    for args in [
+        ["switch", "--create", "feature", "--no-hooks", "--yes"].as_slice(),
+        ["switch", "main", "--no-hooks", "--yes"].as_slice(),
+    ] {
+        let output = repo.wt_command().args(args).output().unwrap();
+        assert!(
+            output.status.success(),
+            "wt {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 
     snapshot_switch("post_switch_target_variable_existing", &repo, &["feature"]);
 
@@ -1593,7 +1611,12 @@ approved-commands = [
     let mut cmd = make_snapshot_cmd(&repo, "switch", &["--create", "feature"], None);
     cmd.env("WORKTRUNK_TEST_SERIAL_CONCURRENT", "1");
     set_temp_home_env(&mut cmd, temp_home.path());
-    let _ = cmd.output().unwrap();
+    let output = cmd.output().unwrap();
+    assert!(
+        output.status.success(),
+        "wt switch --create failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 
     let worktree_path = repo.root_path().parent().unwrap().join("repo.feature");
     let order_file = worktree_path.join("serial_order.txt");
@@ -1632,7 +1655,12 @@ approved-commands = [
     let mut cmd = make_snapshot_cmd(&repo, "switch", &["--create", "feature"], None);
     cmd.env("WORKTRUNK_TEST_SERIAL_CONCURRENT", "1");
     set_temp_home_env(&mut cmd, temp_home.path());
-    let _ = cmd.output().unwrap();
+    let output = cmd.output().unwrap();
+    assert!(
+        output.status.success(),
+        "wt switch --create failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 
     let worktree_path = repo.root_path().parent().unwrap().join("repo.feature");
     wait_for_file_content(&worktree_path.join("first_marker.txt"));

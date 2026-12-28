@@ -27,7 +27,7 @@ env:
 
 jobs:
   code-coverage:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     steps:
     - name: 📂 Checkout code
       uses: actions/checkout@v7
@@ -35,12 +35,12 @@ jobs:
     - uses: baptiste0928/cargo-install@v3
       with:
         crate: cargo-llvm-cov
-        version: "=0.9.2"
+        version: "=0.9.4"
 
     - uses: baptiste0928/cargo-install@v3
       with:
         crate: cargo-nextest
-        version: "=0.9.152"
+        version: "=0.9.154"
 
     - name: 💰 Cache
       uses: Swatinem/rust-cache@v2
@@ -53,13 +53,14 @@ jobs:
     - name: Install shells (zsh, fish)
       # Bounded like .github/actions/tend-setup's copy.
       run: |
+        sudo find /etc/apt/sources.list.d -type f ! -name ubuntu.sources -delete
         sudo timeout -k 30 300 apt-get update
         sudo timeout -k 30 300 apt-get install -y zsh fish
 
     - name: Install nushell
       uses: hustcer/setup-nu@v3
       with:
-        version: '0.117.0'
+        version: '0.118.0'
 
     # Ensure nothing remains from caching
     - run: cargo llvm-cov clean --workspace
@@ -76,7 +77,7 @@ jobs:
         path: cobertura.xml
 
     - name: Upload to codecov.io
-      uses: codecov/codecov-action@v7.1.1
+      uses: codecov/codecov-action@v7.2.0
       with:
         use_pypi: true
         version: 11.3.1

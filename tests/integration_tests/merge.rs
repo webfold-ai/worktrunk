@@ -1,7 +1,7 @@
 use crate::common::{
     SLEEP_FOR_ABSENCE_CHECK, TestRepo, make_snapshot_cmd, merge_scenario,
     mock_commands::{create_mock_cargo, create_mock_llm_auth},
-    repo, repo_with_alternate_primary, repo_with_main_worktree, repo_with_multi_commit_feature,
+    prepend_path, repo, repo_with_alternate_primary, repo_with_multi_commit_feature,
     repo_with_remote, setup_snapshot_settings, wait_for_file, wait_for_file_content,
     wait_for_worktree_removed,
 };
@@ -13,42 +13,23 @@ use rstest::rstest;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// Create a PATH with the given mock bin directory prepended, preserving variable case.
-///
-/// Returns (variable_name, value) where variable_name preserves the case found
-/// in the environment (important for Windows where env vars are case-insensitive
-/// but Rust stores them case-sensitively - using "PATH" when the system has "Path"
-/// creates a duplicate).
-fn make_path_with_mock_bin(bin_dir: &Path) -> (String, String) {
-    // Find the actual PATH variable name to avoid creating a duplicate with different case
-    let (path_var_name, current_path) = std::env::vars_os()
-        .find(|(k, _)| k.eq_ignore_ascii_case("PATH"))
-        .map(|(k, v)| (k.to_string_lossy().into_owned(), Some(v)))
-        .unwrap_or(("PATH".to_string(), None));
-
-    let mut paths: Vec<PathBuf> = current_path
-        .as_deref()
-        .map(|p| std::env::split_paths(p).collect())
-        .unwrap_or_default();
-    paths.insert(0, bin_dir.to_path_buf());
-    let new_path = std::env::join_paths(&paths)
-        .unwrap()
-        .to_string_lossy()
-        .into_owned();
-
-    (path_var_name, new_path)
-}
-
+/// Snapshot `wt merge` with `env_vars` set and, when given, `mock_bin` first
+/// on PATH as the mock playback's config dir.
 fn snapshot_merge_with_env(
     test_name: &str,
     repo: &TestRepo,
     args: &[&str],
     cwd: Option<&Path>,
+    mock_bin: Option<&Path>,
     env_vars: &[(&str, &str)],
 ) {
     let settings = setup_snapshot_settings(repo);
     settings.bind(|| {
         let mut cmd = make_snapshot_cmd(repo, "merge", args, cwd);
+        if let Some(mock_bin) = mock_bin {
+            prepend_path(&mut cmd, mock_bin);
+            cmd.env("WORKTRUNK_TEST_MOCK_CONFIG_DIR", mock_bin);
+        }
         for (key, value) in env_vars {
             cmd.env(key, value);
         }
@@ -89,6 +70,8 @@ fn assert_hidden_untracked_auto_staging_warning(output: &std::process::Output, c
 #[rstest]
 fn test_merge_fast_forward(merge_scenario: (TestRepo, PathBuf)) {
     let (repo, feature_wt) = merge_scenario;
+    repo.run_git(&["config", "branch.feature.remote", "origin"]);
+    repo.run_git(&["config", "branch.feature.merge", "refs/heads/feature"]);
 
     // Merge feature into main
     assert_cmd_snapshot!(make_snapshot_cmd(
@@ -97,6 +80,10 @@ fn test_merge_fast_forward(merge_scenario: (TestRepo, PathBuf)) {
         &["main"],
         Some(&feature_wt)
     ));
+
+    // The deleted branch takes its config with it, as with `git branch -D`.
+    let config = repo.git_output(&["config", "--local", "--list", "--name-only"]);
+    assert!(!config.contains("branch.feature."), "{config}");
 }
 
 /// A diff between two revisions passes them as two arguments, and git checks
@@ -436,8 +423,8 @@ fn test_merge_error_detached_head(repo: TestRepo) {
 }
 
 #[rstest]
-fn test_merge_squash_deterministic(mut repo_with_main_worktree: TestRepo) {
-    let repo = &mut repo_with_main_worktree;
+fn test_merge_squash_deterministic(mut repo: TestRepo) {
+    let repo = &mut repo;
     // Create a feature worktree and make multiple commits
     let feature_wt = repo.add_worktree("feature");
     repo.commit_in_worktree(&feature_wt, "file1.txt", "content 1", "feat: add file 1");
@@ -454,8 +441,8 @@ fn test_merge_squash_deterministic(mut repo_with_main_worktree: TestRepo) {
 }
 
 #[rstest]
-fn test_merge_squash_with_llm(mut repo_with_main_worktree: TestRepo) {
-    let repo = &mut repo_with_main_worktree;
+fn test_merge_squash_with_llm(mut repo: TestRepo) {
+    let repo = &mut repo;
     // Create a feature worktree and make multiple commits
     let feature_wt = repo.add_worktree("feature");
     repo.commit_in_worktree(
@@ -489,8 +476,8 @@ command = "cat >/dev/null && echo 'feat: implement user authentication system'"
 }
 
 #[rstest]
-fn test_merge_squash_llm_command_not_found(mut repo_with_main_worktree: TestRepo) {
-    let repo = &mut repo_with_main_worktree;
+fn test_merge_squash_llm_command_not_found(mut repo: TestRepo) {
+    let repo = &mut repo;
     // Create a feature worktree and make multiple commits
     let feature_wt = repo.add_worktree("feature");
     repo.commit_in_worktree(&feature_wt, "file1.txt", "content 1", "feat: new feature");
@@ -508,8 +495,8 @@ fn test_merge_squash_llm_command_not_found(mut repo_with_main_worktree: TestRepo
 }
 
 #[rstest]
-fn test_merge_squash_llm_error(mut repo_with_main_worktree: TestRepo) {
-    let repo = &mut repo_with_main_worktree;
+fn test_merge_squash_llm_error(mut repo: TestRepo) {
+    let repo = &mut repo;
     // Test that LLM command errors show proper gutter formatting with full command
 
     // Create a feature worktree and make commits
@@ -538,8 +525,8 @@ command = "cat > /dev/null; echo 'Error: connection refused' >&2 && exit 1"
 }
 
 #[rstest]
-fn test_merge_squash_single_commit(mut repo_with_main_worktree: TestRepo) {
-    let repo = &mut repo_with_main_worktree;
+fn test_merge_squash_single_commit(mut repo: TestRepo) {
+    let repo = &mut repo;
     // Create a feature worktree with only one commit
     let feature_wt =
         repo.add_worktree_with_commit("feature", "file1.txt", "content", "feat: single commit");
@@ -568,8 +555,8 @@ fn test_merge_no_squash(repo_with_multi_commit_feature: TestRepo) {
 }
 
 #[rstest]
-fn test_merge_squash_empty_changes(mut repo_with_main_worktree: TestRepo) {
-    let repo = &mut repo_with_main_worktree;
+fn test_merge_squash_empty_changes(mut repo: TestRepo) {
+    let repo = &mut repo;
     // Create a feature worktree with commits that result in no net changes
     let feature_wt = repo.add_worktree("feature");
 
@@ -601,8 +588,8 @@ fn test_merge_squash_empty_changes(mut repo_with_main_worktree: TestRepo) {
 }
 
 #[rstest]
-fn test_merge_auto_commit_deterministic(mut repo_with_main_worktree: TestRepo) {
-    let repo = &mut repo_with_main_worktree;
+fn test_merge_auto_commit_deterministic(mut repo: TestRepo) {
+    let repo = &mut repo;
     // Create a feature worktree with a commit
     let feature_wt = repo.add_worktree_with_commit(
         "feature",
@@ -629,10 +616,10 @@ fn test_merge_auto_commit_deterministic(mut repo_with_main_worktree: TestRepo) {
 /// in the preserved source worktree.
 #[rstest]
 fn test_merge_ignores_untracked_only_changes_outside_stage_scope(
-    mut repo_with_main_worktree: TestRepo,
+    mut repo: TestRepo,
     #[values("none", "tracked")] stage: &str,
 ) {
-    let repo = &mut repo_with_main_worktree;
+    let repo = &mut repo;
     let feature_wt =
         repo.add_worktree_with_commit("feature", "feature.txt", "feature", "Add feature");
     fs::create_dir_all(feature_wt.join(".config")).unwrap();
@@ -681,8 +668,8 @@ fn test_merge_ignores_untracked_only_changes_outside_stage_scope(
 }
 
 #[rstest]
-fn test_merge_auto_commit_with_llm(mut repo_with_main_worktree: TestRepo) {
-    let repo = &mut repo_with_main_worktree;
+fn test_merge_auto_commit_with_llm(mut repo: TestRepo) {
+    let repo = &mut repo;
     // Create a feature worktree with a commit
     let feature_wt = repo.add_worktree_with_commit(
         "feature",
@@ -737,8 +724,8 @@ command = "cat >/dev/null && echo 'fix: update file 1 content'"
 }
 
 #[rstest]
-fn test_merge_with_untracked_files(mut repo_with_main_worktree: TestRepo) {
-    let repo = &mut repo_with_main_worktree;
+fn test_merge_with_untracked_files(mut repo: TestRepo) {
+    let repo = &mut repo;
     // Create a feature worktree with one commit
     let feature_wt =
         repo.add_worktree_with_commit("feature", "file1.txt", "content 1", "feat: add file 1");
@@ -1595,17 +1582,13 @@ command = "{llm_path_str}"
     fs::write(repo.test_config_path(), worktrunk_config).unwrap();
 
     // Merge with --yes to skip approval prompts for commands
-    let (path_var, path_with_bin) = make_path_with_mock_bin(&bin_dir);
-    let bin_dir_str = bin_dir.to_string_lossy();
     snapshot_merge_with_env(
         "readme_example_complex",
         &repo,
         &["main", "--yes"],
         Some(&feature_wt),
-        &[
-            (&path_var, &path_with_bin),
-            ("WORKTRUNK_TEST_MOCK_CONFIG_DIR", &bin_dir_str),
-        ],
+        Some(&bin_dir),
+        &[],
     );
 }
 
@@ -1701,19 +1684,14 @@ impl Registry {
         .join(".wt-directive-docs-merge");
     fs::write(&directive_file, "").unwrap();
 
-    let (path_var, path_with_bin) = make_path_with_mock_bin(&bin_dir);
-    let bin_dir_str = bin_dir.to_string_lossy();
     let directive_file_str = directive_file.to_string_lossy().into_owned();
     snapshot_merge_with_env(
         "docs_merge_pre_merge_hook",
         &repo,
         &["--yes"],
         Some(&feature_wt),
-        &[
-            (&path_var, &path_with_bin),
-            ("WORKTRUNK_TEST_MOCK_CONFIG_DIR", &bin_dir_str),
-            ("WORKTRUNK_DIRECTIVE_CD_FILE", &directive_file_str),
-        ],
+        Some(&bin_dir),
+        &[("WORKTRUNK_DIRECTIVE_CD_FILE", &directive_file_str)],
     );
 }
 
@@ -1777,6 +1755,7 @@ logic, and authentication tests.";
         &repo,
         &[],
         Some(&feature_wt),
+        None,
         &[
             (
                 "WORKTRUNK_COMMIT__GENERATION__COMMAND",
@@ -2000,8 +1979,8 @@ fn test_merge_no_commit_refuses_untracked_files_hidden_by_user_config(mut repo: 
 }
 
 #[rstest]
-fn test_merge_no_commits(mut repo_with_main_worktree: TestRepo) {
-    let repo = &mut repo_with_main_worktree;
+fn test_merge_no_commits(mut repo: TestRepo) {
+    let repo = &mut repo;
 
     // Create a feature worktree with NO commits (just branched from main)
     let feature_wt = repo.add_worktree("no-commits");
@@ -2016,8 +1995,8 @@ fn test_merge_no_commits(mut repo_with_main_worktree: TestRepo) {
 }
 
 #[rstest]
-fn test_merge_no_commits_with_changes(mut repo_with_main_worktree: TestRepo) {
-    let repo = &mut repo_with_main_worktree;
+fn test_merge_no_commits_with_changes(mut repo: TestRepo) {
+    let repo = &mut repo;
 
     // Create a feature worktree with NO commits but WITH uncommitted changes
     let feature_wt = repo.add_worktree("no-commits-dirty");
@@ -2754,8 +2733,8 @@ fn test_merge_to_non_default_target(repo: TestRepo) {
 }
 
 #[rstest]
-fn test_merge_squash_with_working_tree_creates_backup(mut repo_with_main_worktree: TestRepo) {
-    let repo = &mut repo_with_main_worktree;
+fn test_merge_squash_with_working_tree_creates_backup(mut repo: TestRepo) {
+    let repo = &mut repo;
 
     // Create a feature worktree with multiple commits
     let feature_wt = repo.add_worktree("feature");
@@ -3532,9 +3511,9 @@ fn test_step_commit_detached_head(mut repo: TestRepo) {
 // =============================================================================
 
 #[rstest]
-fn test_merge_error_uncommitted_changes_with_no_commit(mut repo_with_main_worktree: TestRepo) {
+fn test_merge_error_uncommitted_changes_with_no_commit(mut repo: TestRepo) {
     // Tests the `uncommitted_changes()` error function when using --no-commit with dirty tree
-    let repo = &mut repo_with_main_worktree;
+    let repo = &mut repo;
 
     // Create a feature worktree
     let feature_wt = repo.add_worktree("feature");
@@ -4051,9 +4030,7 @@ command = "cat >/dev/null && echo 'feat: add new_file'"
 /// `--dry-run` should mirror `--stage` against a temp index so the prompt reflects what a
 /// real run would send the LLM — including untracked files that aren't yet in the index.
 #[rstest]
-#[case::default(false)]
-#[case::glob_pathspecs(true)]
-fn test_step_commit_dry_run_stages_untracked(repo: TestRepo, #[case] glob_pathspecs: bool) {
+fn test_step_commit_dry_run_stages_untracked(repo: TestRepo) {
     // Untracked, never `git add`'d. Default --stage=all would pick this up at commit time.
     fs::write(repo.root_path().join("untracked.txt"), "untracked content")
         .expect("Failed to write file");
@@ -4065,10 +4042,8 @@ command = "cat >/dev/null && echo 'feat: add untracked'"
     fs::write(repo.test_config_path(), worktrunk_config).unwrap();
 
     let output = make_snapshot_cmd(&repo, "step", &["commit", "--dry-run"], None)
-        // The worktree-root case exercises the empty relative path in the
-        // temporary-index exclusion.
+        // The temporary index is created inside the worktree being staged.
         .env("TMPDIR", repo.root_path())
-        .env("GIT_GLOB_PATHSPECS", if glob_pathspecs { "1" } else { "0" })
         .output()
         .expect("wt step commit --dry-run failed");
     let stdout = String::from_utf8(output.stdout).unwrap();
@@ -4117,6 +4092,12 @@ command = "cat >/dev/null && echo 'fallback'"
     .output()
     .expect("wt step commit --dry-run --stage=none failed");
     let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        output.status.success() && stdout.contains("<diff>"),
+        "--dry-run should print the prompt; got status {:?}, stderr:\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
     assert!(
         !stdout.contains("untracked.txt"),
         "--stage=none should skip untracked files in the dry-run prompt; got stdout:\n{stdout}"
@@ -4253,7 +4234,7 @@ fn test_step_commit_dry_run_propagates_git_add_failure(repo: TestRepo) {
     );
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("git add -A -- . failed"),
+        stderr.contains("git add -A failed"),
         "expected the failing git add command; got stderr:\n{stderr}"
     );
 }
@@ -4582,34 +4563,6 @@ fn stop_feature_mid_rebase(repo: &mut TestRepo) -> PathBuf {
     feature_wt
 }
 
-/// Leave `feature` stopped mid-rebase with one commit already replayed.
-///
-/// [`stop_feature_mid_rebase`] conflicts on the first pick, which leaves the
-/// detached HEAD *at* main — so a push from there carries nothing and reports
-/// up to date. Only once a pick has landed does the detached HEAD hold commits
-/// a fast-forward would move the target onto.
-fn stop_feature_mid_rebase_after_one_pick(repo: &mut TestRepo) -> PathBuf {
-    let feature_wt = repo.add_worktree("feature");
-    repo.commit_in_worktree(&feature_wt, "clean.txt", "feature\n", "Replays cleanly");
-    repo.commit_in_worktree(&feature_wt, "conflict.txt", "feature\n", "Feature edit");
-    fs::write(repo.root_path().join("conflict.txt"), "main\n").unwrap();
-    repo.run_git(&["add", "conflict.txt"]);
-    repo.run_git(&["commit", "-m", "Main edit"]);
-
-    let rebase = repo
-        .git_command()
-        .current_dir(&feature_wt)
-        .args(["rebase", "main"])
-        .run()
-        .unwrap();
-    assert!(
-        !rebase.status.success(),
-        "rebase should have stopped on the second pick"
-    );
-
-    feature_wt
-}
-
 /// Leave `feature` stopped in a conflicted merge, which keeps HEAD on the branch.
 fn stop_feature_mid_merge(repo: &mut TestRepo) -> PathBuf {
     let feature_wt = feature_conflicting_with_main(repo);
@@ -4632,6 +4585,30 @@ fn stop_feature_mid_merge(repo: &mut TestRepo) -> PathBuf {
     );
 
     feature_wt
+}
+
+/// Git says how to go on when it stops at a conflict, but not when a signal ends
+/// it partway, so wt names the way out of the rebase left in progress.
+#[rstest]
+#[cfg(unix)]
+fn test_step_rebase_killed_partway(mut repo: TestRepo) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let feature_wt = feature_conflicting_with_main(&mut repo);
+    // Git runs this hook after moving onto the target, before the first pick.
+    let hooks = repo.home_path().join("git-hooks");
+    fs::create_dir_all(&hooks).unwrap();
+    let hook = hooks.join("post-checkout");
+    fs::write(&hook, "#!/bin/sh\nkill -KILL $PPID\n").unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    repo.run_git(&["config", "core.hooksPath", hooks.to_str().unwrap()]);
+
+    assert_cmd_snapshot!(make_snapshot_cmd(
+        &repo,
+        "step",
+        &["rebase", "main"],
+        Some(&feature_wt)
+    ));
 }
 
 /// Mid-rebase, HEAD is detached on a linear extension of the target, so the
@@ -4760,33 +4737,6 @@ fn test_merge_refuses_unmerged_paths(mut repo: TestRepo) {
         repo.head_sha_in(&feature_wt),
         head_before,
         "the refusal must leave HEAD alone; merging here would commit the conflict markers"
-    );
-}
-
-/// `wt step push` stages nothing, so the index gate above cannot speak for it —
-/// the hazard is HEAD itself. Mid-rebase the detached HEAD is a linear extension
-/// of the target, so the fast-forward check passes and the push moves the target
-/// branch onto a half-replayed history whose worktree still holds conflict
-/// markers, leaving the rebase open behind it.
-#[rstest]
-fn test_step_push_refuses_mid_rebase(mut repo: TestRepo) {
-    let feature_wt = stop_feature_mid_rebase_after_one_pick(&mut repo);
-    // The primary worktree is on main, so its HEAD is main's tip.
-    let main_before = repo.head_sha();
-    assert_ne!(
-        repo.head_sha_in(&feature_wt),
-        main_before,
-        "the detached HEAD has to carry a replayed commit, or the push is a no-op"
-    );
-
-    assert_cmd_snapshot!(
-        "step_push_refuses_mid_rebase",
-        make_snapshot_cmd(&repo, "step", &["push", "main"], Some(&feature_wt))
-    );
-    assert_eq!(
-        repo.head_sha(),
-        main_before,
-        "main must not move while the rebase is open"
     );
 }
 
@@ -4930,69 +4880,6 @@ fn test_step_rebase_fast_forwarded_json(mut repo: TestRepo) {
     let parsed: serde_json::Value = serde_json::from_slice(&output.stdout).expect("valid JSON");
     assert_eq!(parsed["outcome"], "fast_forwarded");
     assert_eq!(parsed["target"], "main");
-}
-
-/// `step push --format=json` reports `fast_forwarded` plus commit count.
-#[rstest]
-fn test_step_push_fast_forwarded_json(mut repo: TestRepo) {
-    let feature_wt = repo.add_worktree_with_commit("feature", "f.txt", "x", "feat: x");
-
-    let output = repo
-        .wt_command()
-        .args(["step", "push", "--format=json"])
-        .current_dir(&feature_wt)
-        .output()
-        .unwrap();
-    assert!(output.status.success());
-    let parsed: serde_json::Value = serde_json::from_slice(&output.stdout).expect("valid JSON");
-    assert_eq!(parsed["outcome"], "fast_forwarded");
-    assert_eq!(parsed["target"], "main");
-    assert_eq!(parsed["commits"], 1);
-}
-
-/// `step push --no-ff --format=json` reports `merge_commit` and includes
-/// the new merge SHA — the field that was previously discarded.
-#[rstest]
-fn test_step_push_no_ff_json(mut repo: TestRepo) {
-    let feature_wt = repo.add_worktree_with_commit("feature", "f.txt", "x", "feat: x");
-
-    let output = repo
-        .wt_command()
-        .args(["step", "push", "--no-ff", "--format=json"])
-        .current_dir(&feature_wt)
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "step push --no-ff --format=json failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let parsed: serde_json::Value = serde_json::from_slice(&output.stdout).expect("valid JSON");
-    assert_eq!(parsed["outcome"], "merge_commit");
-    assert_eq!(parsed["target"], "main");
-    assert_eq!(parsed["commits"], 1);
-    let merge_sha = parsed["merge_sha"].as_str().expect("merge_sha string");
-    assert_eq!(
-        merge_sha.len(),
-        40,
-        "expected full 40-char merge SHA, got {merge_sha}"
-    );
-}
-
-/// `step push --format=json` reports `up_to_date` when target already contains HEAD.
-#[rstest]
-fn test_step_push_up_to_date_json(mut repo: TestRepo) {
-    let feature_wt = repo.add_worktree("feature");
-    let output = repo
-        .wt_command()
-        .args(["step", "push", "--format=json"])
-        .current_dir(&feature_wt)
-        .output()
-        .unwrap();
-    assert!(output.status.success());
-    let parsed: serde_json::Value = serde_json::from_slice(&output.stdout).expect("valid JSON");
-    assert_eq!(parsed["outcome"], "up_to_date");
-    assert_eq!(parsed["commits"], 0);
 }
 
 /// `step commit --format=json` reports the new commit's SHA + message + stage_mode.
@@ -5266,13 +5153,14 @@ fn test_step_squash_reports_how_to_reattach_head(repo_with_multi_commit_feature:
     let feature_wt = &repo.worktrees["feature"];
     let feature_dir = feature_wt.to_str().unwrap();
 
-    // The hook seals the worktree's git directory before rejecting the commit,
-    // so the reattach that follows can't write HEAD either.
+    // The hook leaves a stale HEAD.lock in the worktree's git directory before
+    // rejecting the commit, so the reattach that follows can't write HEAD
+    // either, whatever the user's privileges.
     let hook = repo.root_path().join(".git/hooks/pre-commit");
     fs::create_dir_all(hook.parent().unwrap()).unwrap();
     fs::write(
         &hook,
-        "#!/bin/sh\nchmod a-w \"$(git rev-parse --absolute-git-dir)\"\nexit 1\n",
+        "#!/bin/sh\ntouch \"$(git rev-parse --absolute-git-dir)/HEAD.lock\"\nexit 1\n",
     )
     .unwrap();
     fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
@@ -5290,8 +5178,7 @@ fn test_step_squash_reports_how_to_reattach_head(repo_with_multi_commit_feature:
 
     let git_dir =
         PathBuf::from(repo.git_output(&["-C", feature_dir, "rev-parse", "--absolute-git-dir"]));
-    let sealed = fs::write(git_dir.join("write-probe"), "x").is_err();
-    fs::set_permissions(&git_dir, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::remove_file(git_dir.join("HEAD.lock")).unwrap();
     repo.run_git(&[
         "-C",
         feature_dir,
@@ -5299,12 +5186,6 @@ fn test_step_squash_reports_how_to_reattach_head(repo_with_multi_commit_feature:
         "HEAD",
         "refs/heads/feature",
     ]);
-    if !sealed {
-        // Running with privileges that ignore the read-only directory, so the
-        // reattach succeeded and there is no message to assert.
-        return;
-    }
-
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         !output.status.success() && stderr.contains("git symbolic-ref HEAD refs/heads/feature"),
@@ -5602,8 +5483,8 @@ fn test_merge_ff_flag_overrides_config(merge_scenario: (TestRepo, PathBuf)) {
 
 /// --no-ff with diverged branches: rebase first, then merge commit.
 #[rstest]
-fn test_merge_no_ff_with_rebase(mut repo_with_main_worktree: TestRepo) {
-    let repo = &mut repo_with_main_worktree;
+fn test_merge_no_ff_with_rebase(mut repo: TestRepo) {
+    let repo = &mut repo;
     let main_wt = repo.root_path().to_path_buf();
     let feature_wt = repo.add_worktree("feature");
 
@@ -5632,8 +5513,8 @@ fn test_merge_no_ff_with_rebase(mut repo_with_main_worktree: TestRepo) {
 
 /// --no-ff when already up to date (no commits to merge).
 #[rstest]
-fn test_merge_no_ff_already_up_to_date(mut repo_with_main_worktree: TestRepo) {
-    let repo = &mut repo_with_main_worktree;
+fn test_merge_no_ff_already_up_to_date(mut repo: TestRepo) {
+    let repo = &mut repo;
     let feature_wt = repo.add_worktree("feature");
 
     // Don't make any commits on feature - it's at the same point as main
@@ -5651,8 +5532,8 @@ fn test_merge_no_ff_already_up_to_date(mut repo_with_main_worktree: TestRepo) {
 /// because --no-ff still requires a fast-forward relationship (rebase first, then
 /// merge commit). This verifies the error path.
 #[rstest]
-fn test_merge_no_ff_diverged_no_rebase(mut repo_with_main_worktree: TestRepo) {
-    let repo = &mut repo_with_main_worktree;
+fn test_merge_no_ff_diverged_no_rebase(mut repo: TestRepo) {
+    let repo = &mut repo;
     let main_wt = repo.root_path().to_path_buf();
     let feature_wt = repo.add_worktree("feature");
 
@@ -5676,8 +5557,8 @@ fn test_merge_no_ff_diverged_no_rebase(mut repo_with_main_worktree: TestRepo) {
 /// Verifies that after a --no-ff merge, the target worktree's working tree
 /// reflects the merge commit (not the old HEAD).
 #[rstest]
-fn test_merge_no_ff_syncs_target_worktree(mut repo_with_main_worktree: TestRepo) {
-    let repo = &mut repo_with_main_worktree;
+fn test_merge_no_ff_syncs_target_worktree(mut repo: TestRepo) {
+    let repo = &mut repo;
     let main_wt = repo.root_path().to_path_buf();
     let feature_wt = repo.add_worktree("feature");
 
@@ -5735,8 +5616,8 @@ fn test_merge_no_ff_syncs_target_worktree(mut repo_with_main_worktree: TestRepo)
 /// touch. The two-tree merge carries them in place — staged state preserved,
 /// stash list untouched — while the merge commit lands.
 #[rstest]
-fn test_merge_no_ff_dirty_target_stays_in_place(mut repo_with_main_worktree: TestRepo) {
-    let repo = &mut repo_with_main_worktree;
+fn test_merge_no_ff_dirty_target_stays_in_place(mut repo: TestRepo) {
+    let repo = &mut repo;
     let main_wt = repo.root_path().to_path_buf();
 
     // Non-overlapping uncommitted state in the target worktree: an untracked
@@ -5795,8 +5676,8 @@ fn test_merge_no_ff_dirty_target_stays_in_place(mut repo_with_main_worktree: Tes
 /// the merge range. The merge should fail safely without creating a merge
 /// commit or losing the dirty changes.
 #[rstest]
-fn test_merge_no_ff_dirty_target_conflict(mut repo_with_main_worktree: TestRepo) {
-    let repo = &mut repo_with_main_worktree;
+fn test_merge_no_ff_dirty_target_conflict(mut repo: TestRepo) {
+    let repo = &mut repo;
     let main_wt = repo.root_path().to_path_buf();
 
     // Make main worktree dirty with a file that will conflict
@@ -5848,8 +5729,8 @@ fn test_merge_no_ff_dirty_target_conflict(mut repo_with_main_worktree: TestRepo)
 /// the branch and its worktree move together or not at all — no half-landed
 /// merge leaving the worktree stale behind its own branch.
 #[rstest]
-fn test_merge_no_ff_sync_failure_rolls_back(mut repo_with_main_worktree: TestRepo) {
-    let repo = &mut repo_with_main_worktree;
+fn test_merge_no_ff_sync_failure_rolls_back(mut repo: TestRepo) {
+    let repo = &mut repo;
     let main_wt = repo.root_path().to_path_buf();
     let feature_wt = repo.add_worktree("feature");
 
@@ -5999,6 +5880,33 @@ fn test_merge_json(repo: TestRepo) {
       "removed": true
     }
     "#);
+}
+
+/// Uncommitted changes on a branch with no commits are committed, with nothing
+/// to squash. The JSON says so, as the progress line does, whether or not
+/// squashing is enabled.
+#[rstest]
+#[case::squash(&[])]
+#[case::no_squash(&["--no-squash"])]
+fn test_merge_json_reports_commit_without_squash(mut repo: TestRepo, #[case] args: &[&str]) {
+    let feature_wt = repo.add_worktree("feature");
+    fs::write(feature_wt.join("new.txt"), "new").unwrap();
+
+    let output = repo
+        .wt_command()
+        .args(["merge", "--format=json", "--no-hooks"])
+        .args(args)
+        .current_dir(&feature_wt)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr)
+        .ansi_strip()
+        .into_owned();
+    assert!(output.status.success(), "{stderr}");
+    assert!(stderr.contains("Committed changes"), "{stderr}");
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(json["committed"], true, "{json}");
+    assert_eq!(json["squashed"], false, "{json}");
 }
 
 /// Regression: post-merge integration check uses the LOCAL target ref, not the
@@ -6568,11 +6476,10 @@ exec "$WORKTRUNK_TEST_REAL_GIT" "$@"
     let wrapper_git = wrapper.path().join("git");
     fs::write(&wrapper_git, script).unwrap();
     fs::set_permissions(&wrapper_git, fs::Permissions::from_mode(0o755)).unwrap();
-    let (path_var, path) = make_path_with_mock_bin(wrapper.path());
     let mut command = repo.wt_command();
+    prepend_path(&mut command, wrapper.path());
     command
         .current_dir(&feature)
-        .env(path_var, path)
         .env("WORKTRUNK_TEST_REAL_GIT", which::which("git").unwrap())
         .env("WORKTRUNK_TEST_SYNCED", &synced);
     if merge {

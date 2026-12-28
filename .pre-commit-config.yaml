@@ -11,7 +11,7 @@ repos:
         exclude: '.*\.(rs|snap)$'
   # pre-commit autoupdate reverts to mutable v1 tag; update manually
   - repo: https://github.com/crate-ci/typos
-    rev: v1.52.2
+    rev: v1.53.0
     hooks:
       - id: typos
         # https://github.com/crate-ci/typos/issues/347
@@ -64,8 +64,7 @@ repos:
         entry: '\\x1b\['
         # format.rs strips ANSI codes injected by wrap_ansi crate
         # picker tests verify ANSI dimming behavior
-        # src/testing: validate_ansi_codes tests raw escape sequences
-        exclude: '^(tests/|.*_test\.rs$|src/styling/(mod|format)\.rs$|src/commands/picker/|src/testing/)'
+        exclude: '^(tests/|.*_test\.rs$|src/styling/(mod|format)\.rs$|src/commands/picker/)'
       - id: no-std-canonicalize-in-tests
         name: no-std-canonicalize-in-tests
         description: Use dunce::canonicalize in tests to avoid Windows \\?\ prefix issues
@@ -82,6 +81,15 @@ repos:
         # picker: skim API's selected.output() is not Command::output()
         # src/testing, tests, benches: test utilities run commands directly
         exclude: '^(src/shell_exec\.rs|src/commands/picker/|src/testing/|tests/|benches/)'
+      - id: demo-tests
+        name: demo-tests
+        description: Unit tests for the demo recording scripts in docs/demos/
+        language: python
+        additional_dependencies: ["pytest==9.2.0"]
+        entry: python -m pytest -q docs/demos/tests
+        pass_filenames: false
+        # The tests read the project config schema as well as docs/demos/.
+        files: '^docs/(demos/|public/schema/project-config\.json$)'
 
 ci:
   # pre-commit.ci doesn't have Rust toolchain, so skip Rust-specific hooks.

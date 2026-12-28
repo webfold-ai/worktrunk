@@ -84,8 +84,8 @@ right where std's macro is right throughout.
 A write that names no macro misses that scan entirely, since the scan looks for
 the name: `writeln!(std::io::stderr(), …)`, `std::io::stderr().write_all(…)`, a
 locked handle, a bound one. `check_raw_stderr_writes_go_through_anstream`
-refuses those shapes too, with its own `RAW_STDERR_ALLOWED_PATHS` — currently
-just `progress.rs`, whose spinner holds one lock across a frame (anstream's
+refuses those shapes too, with its own `RAW_STDERR_ALLOWED_PATHS` — such as
+`progress.rs`, whose spinner holds one lock across a frame (anstream's
 `stderr()` has none) and is tty-gated, so nothing of its output ever reaches a
 redirected stderr. The shape to watch for is a message rendered in one place
 and printed several layers below, where the printer has no idea it is handling
@@ -117,7 +117,7 @@ with no result emits nothing; a legitimate JSON null remains a result.
 | Function | Purpose |
 |----------|---------|
 | `change_directory(path)` | Shell cd after wt exits (writes to directive file if set) |
-| `execute(argv)` | Run an external program in the selected worktree |
+| `execute(argv, dir, redirect_stdout_to_stderr)` | Run an external program in `dir`; JSON callers redirect its stdout to stderr |
 | `terminate_output()` | Reset ANSI state on stderr |
 | `is_shell_integration_active()` | Check if directive file set (rarely needed) |
 | `pre_hook_display_path(path)` | Compute display path for pre-hooks |
@@ -277,7 +277,7 @@ Use the appropriate helper function:
 ```rust
 // Pre-hooks: user is at cwd, no cd happens
 execute_planned_hook(&plan, anchor, &ctx, HookType::PreMerge, &extra_vars,
-    FailureStrategy::FailFast, crate::output::pre_hook_display_path(ctx.worktree_path))?;
+    crate::output::pre_hook_display_path(ctx.worktree_path))?;
 
 // Post-hooks: user will cd to destination if shell integration active
 register_planned(&mut announcer, &plan, anchor, &ctx, HookType::PostSwitch, &extra_vars,
@@ -711,7 +711,7 @@ time-to-first-output with work the user didn't ask for.
 Worktrunk marks the boundary with `WORKTRUNK_FIRST_OUTPUT`: handlers
 early-return where output begins, so work before that return is on the hot
 path, work after it is not. See `handle_remove_command` —
-`run_internal_sweep` runs after `handle_remove_output`.
+`sweep_trash` runs after `handle_remove_output`.
 
 ## Information Display: Show Once, Not Twice
 
@@ -1066,7 +1066,7 @@ In a command pipeline the executor already separates the block from the next
 output, so the expansion adds nothing.
 
 **`-vv` (debug):** Developer-facing logging output. MAY violate these guidelines.
-Uses `log::debug!()` with structured format for deep debugging. Not intended for
+Uses `tracing::debug!()` with structured format for deep debugging. Not intended for
 regular users.
 
 ## Path Formatting
@@ -1122,7 +1122,7 @@ eprintln!("{}", success_message(format!(
 - Dry-run previews
 
 **Exceptions:**
-- Debug logging (`log::debug!`) — full paths help debugging
+- Debug logging (`tracing::debug!`) — full paths help debugging
 - Paths passed to git commands — must be real paths
 
 ## Table Column Alignment

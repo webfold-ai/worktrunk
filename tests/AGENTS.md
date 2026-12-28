@@ -2,7 +2,7 @@
 
 ## Running the suite
 
-The project gate is cargo run -- hook pre-merge --yes. Use cargo nextest run --all-features for the full suite, cargo test --lib --bins for unit tests, and cargo test --test integration for integration tests. Add --features shell-integration-tests for real-shell and PTY tests. On Claude Code web, run task setup-web first.
+Use cargo nextest run --all-features for the full suite, cargo test --lib --bins for unit tests, and cargo test --test integration for integration tests. Add --features shell-integration-tests for real-shell and PTY tests.
 
 Tests run under cargo so CARGO_BIN_EXE_wt names the just-built binary. Spawn wt through wt_bin() or the test command helpers, which pin a hardlink against concurrent Cargo replacement. Never derive a target/debug/wt path.
 
@@ -37,11 +37,11 @@ Test child environment layers live in src/testing/mod.rs: STATIC_TEST_ENV_VARS, 
 
 ## Git Config Isolation
 
-No suite Git process may read the developer's global or system config. shell_exec::HERMETIC_TEST_GIT_ENV and the test command helpers apply the same deny floor, including in-process Git through the harness latch. Never mutate the test process environment. A test that changes fixture-construction Git behavior must rebuild the cached standard fixture or bump STANDARD_FIXTURE_VERSION before trusting local results. The detailed mechanism is in src/testing/mod.rs and src/shell_exec.rs.
+No suite Git process may read the developer's global or system config, or the ignore and attributes files Git reads by default from ~/.config/git/. shell_exec::HERMETIC_TEST_GIT_ENV and the test command helpers apply the same deny floor, including in-process Git through the harness latch. A test that changes fixture-construction Git behavior must rebuild the cached standard fixture or bump STANDARD_FIXTURE_VERSION before trusting local results. The detailed mechanism is in src/testing/mod.rs and src/shell_exec.rs.
 
 ## Config Isolation for In-Process Unit Tests
 
-Subprocess helpers do not isolate calls made directly into library code. For in-process approval and user-config tests, start from default state and pass a tempdir-backed path to mutation methods. Do not call global resolvers such as Approvals::load(), approvals_path(), or config_path(): bin-crate tests link the library without its test-only guards and can read the developer's real config. Do not change process-global environment, logging, or shared config files.
+Subprocess helpers do not isolate calls made directly into library code. For in-process approval and user-config tests, start from default state and pass a tempdir-backed path to mutation methods. Do not call global resolvers such as Approvals::load(), approvals_path(), or config_path(): bin-crate tests link the library without its test-only guards and can read the developer's real config.
 
 ## Timing Tests: Polling and Absence Windows
 
@@ -50,6 +50,10 @@ For eventual presence, poll quickly with a generous cap and assert a diagnostic 
 ### Testing absence
 
 An absence test must keep observing through the interval in which the unwanted event could occur. Set up and assert the precondition that would make that event possible before starting the window.
+
+## Signal Fixtures
+
+A hook or alias script that a test interrupts with Ctrl-C waits with sigint_observable_wait() from tests/common/mod.rs under `trap 'exit 130' INT`, or with sigint_observable_wait_bounded() when the script must still reach its end without a key. A foreground `sleep 30` or a single `sleep 30 & wait $!` can outlive the test's deadline under `/bin/sh`; the helper's doc comment says why. Comments on such fixtures describe only what both dash and bash 3.2 do.
 
 ## No Retries
 
@@ -69,7 +73,7 @@ Use insta_cmd for ordinary command behavior. Use a PTY only for terminal contrac
 
 ## No Global State Mutations in Tests
 
-Do not set process environment, logging levels, or unsynchronized statics in parallel tests. Configure a child Command or use a fixture instead.
+Do not set process environment, logging levels, shared config files, or unsynchronized statics in parallel tests. Configure a child Command or use a fixture instead.
 
 ## Snapshot Filters
 
@@ -78,6 +82,8 @@ For a path placeholder that may have adjacent ANSI styling, use add_path_placeho
 ## Test Style
 
 Test a belief at the cheapest boundary that proves it: direct tests for parsing and state transitions; integration for Git, filesystem, and process wiring; PTY for terminal behavior. Assert topology and absence preconditions in the fixture, not only in comments. When route choice matters, assert the recorded call as well as the result. Prefer one test with minimal contrasting inputs for one belief. Do not test a dependency's own constructor.
+
+Keep a reworked test on every platform its behavior covers. To observe a spawned child, such as its cwd, configure the cross-platform mock from src/testing/mock_stub.rs instead of writing a #[cfg(unix)] script.
 
 ### Guards that scan source text
 

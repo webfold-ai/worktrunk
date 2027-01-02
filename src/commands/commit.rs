@@ -339,15 +339,23 @@ pub(crate) fn fleet_managed(path: &std::path::Path) -> bool {
     {
         return true;
     }
+    // Inspect both fetch and push destinations, including renamed remotes
+    // and additional push URLs. A standalone repo may have no remotes at all.
     let Ok(remote) = std::process::Command::new("git")
         .current_dir(path)
-        .args(["remote", "get-url", "--push", "--all", "origin"])
+        .args(["remote", "-v"])
         .output()
     else {
         return true;
     };
-    let url = String::from_utf8_lossy(&remote.stdout).to_ascii_lowercase();
-    url.contains("webfold-ai/") || url.contains("tasmanian-cloud/")
+    if !remote.status.success() {
+        return true;
+    }
+    let Ok(urls) = std::str::from_utf8(&remote.stdout) else {
+        return true;
+    };
+    let urls = urls.to_ascii_lowercase();
+    urls.contains("webfold-ai/") || urls.contains("tasmanian-cloud/")
 }
 fn fleet_gate(path: &std::path::Path, args: &[&str]) -> anyhow::Result<()> {
     let status = std::process::Command::new("/usr/local/bin/fleet-commit-guard")
@@ -390,6 +398,9 @@ fn fleet_recognises_https_and_ssh_and_fails_closed_without_git() {
         "origin",
         "git@github.com:tasmanian-cloud/project.git",
     ]);
+    assert!(fleet_managed(&dir));
+    git(&["remote", "rename", "origin", "upstream"]);
+    git(&["remote", "set-url", "--push", "upstream", "https://example.invalid/local"]);
     assert!(fleet_managed(&dir));
     std::fs::remove_dir_all(&dir).unwrap();
     assert!(fleet_managed(&dir));

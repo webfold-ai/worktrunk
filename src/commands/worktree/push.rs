@@ -129,6 +129,12 @@ impl MergeContext {
         // branch onto a half-replayed history whose worktree still holds
         // conflict markers — leaving the rebase open behind it.
         repo.ensure_no_operation_in_progress("push")?;
+        if crate::commands::commit::fleet_managed(repo.current_worktree().path()) {
+            return Err(anyhow::anyhow!(
+                "Managed branch: preserve history and submit the signed head for review"
+            )
+            .into());
+        }
 
         let target_branch = repo.require_target_branch(target)?;
         // A registered worktree git calls prunable can't receive the sync in

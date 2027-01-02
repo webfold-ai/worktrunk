@@ -23,6 +23,12 @@ pub fn handle_rebase(repo: &Repository, target: Option<&str>) -> anyhow::Result<
     // detached on a linear extension of the target, so the up-to-date check
     // below would report success over a tree that still holds conflict markers.
     repo.ensure_no_operation_in_progress("rebase")?;
+    if crate::commands::commit::fleet_managed(repo.current_worktree().path()) {
+        return Err(anyhow::anyhow!(
+            "Managed branch: preserve history and submit the signed head for review"
+        )
+        .into());
+    }
 
     // Get and validate target ref (any commit-ish for rebase)
     let integration_target = repo.require_target_ref(target)?;

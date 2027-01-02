@@ -109,6 +109,12 @@ pub fn handle_squash_in(
     // about hooks for a squash that cannot happen.
     let wt = repo.worktree_at(&env.worktree_path);
     wt.ensure_no_unmerged_paths("squash")?;
+    if crate::commands::commit::fleet_managed(wt.path()) {
+        return Err(anyhow::anyhow!(
+            "Managed branch: preserve history and submit the signed head for review"
+        )
+        .into());
+    }
     // Squash requires being on a branch (can't squash in detached HEAD)
     let current_branch = env.require_branch("squash")?.to_string();
     let ctx = env.context(yes);

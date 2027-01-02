@@ -212,10 +212,21 @@ impl<'a> CommitGenerator<'a> {
         let formatted_message = self.format_message_for_display(&commit_message);
         eprintln!("{}", format_with_gutter(&formatted_message, None));
 
-        wt.run_command(&["commit", "-m", &commit_message])
-            .context("Failed to commit")?;
+        let managed = fleet_managed(wt.path());
+        if managed {
+            fleet_gate(wt.path(), &["preflight"])?;
+        }
+        let mut args = vec!["commit"];
+        if managed {
+            args.push("-S");
+        }
+        args.extend(["-m", &commit_message]);
+        wt.run_command(&args).context("Failed to commit")?;
 
         let commit_sha = wt.run_command(&["rev-parse", "HEAD"])?.trim().to_string();
+        if managed {
+            fleet_gate(wt.path(), &["check", &commit_sha])?;
+        }
         let outcome = CommitOutcome {
             sha: commit_sha,
             message: commit_message,
@@ -320,6 +331,80 @@ impl CommitOptions<'_> {
     }
 }
 
+// Fleet-managed worktrees must use the host verifier. Preserve standalone local projects.
+pub(crate) fn fleet_managed(path: &std::path::Path) -> bool {
+    if std::path::Path::new("/etc/fleetsec")
+        .try_exists()
+        .unwrap_or(true)
+    {
+        return true;
+    }
+    // Inspect both fetch and push destinations, including renamed remotes
+    // and additional push URLs. A standalone repo may have no remotes at all.
+    let Ok(remote) = std::process::Command::new("git")
+        .current_dir(path)
+        .args(["remote", "-v"])
+        .output()
+    else {
+        return true;
+    };
+    if !remote.status.success() {
+        return true;
+    }
+    let Ok(urls) = std::str::from_utf8(&remote.stdout) else {
+        return true;
+    };
+    let urls = urls.to_ascii_lowercase();
+    urls.contains("webfold-ai/") || urls.contains("tasmanian-cloud/")
+}
+fn fleet_gate(path: &std::path::Path, args: &[&str]) -> anyhow::Result<()> {
+    let status = std::process::Command::new("/usr/local/bin/fleet-commit-guard")
+        .current_dir(path)
+        .args(args)
+        .status()?;
+    anyhow::ensure!(
+        status.success(),
+        "Fleet signing policy refused this operation"
+    );
+    Ok(())
+}
+
+#[test]
+fn fleet_recognises_https_and_ssh_and_fails_closed_without_git() {
+    let dir = std::env::temp_dir().join(format!("wt-guard-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let git = |args: &[&str]| {
+        assert!(
+            std::process::Command::new("git")
+                .current_dir(&dir)
+                .args(args)
+                .status()
+                .unwrap()
+                .success()
+        );
+    };
+    git(&["init", "-q"]);
+    git(&[
+        "remote",
+        "add",
+        "origin",
+        "https://github.com/Webfold-AI/project",
+    ]);
+    assert!(fleet_managed(&dir));
+    git(&[
+        "remote",
+        "set-url",
+        "--push",
+        "origin",
+        "git@github.com:tasmanian-cloud/project.git",
+    ]);
+    assert!(fleet_managed(&dir));
+    git(&["remote", "rename", "origin", "upstream"]);
+    git(&["remote", "set-url", "--push", "upstream", "https://example.invalid/local"]);
+    assert!(fleet_managed(&dir));
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(fleet_managed(&dir));
+}
 #[cfg(test)]
 mod tests {
     use super::*;
